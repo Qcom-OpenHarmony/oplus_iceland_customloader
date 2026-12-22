@@ -51,6 +51,7 @@
 #include <Protocol/EFIPmicPon.h>
 #include <Protocol/Print2.h>
 #include <Library/EarlyUsbInit.h>
+#include <Library/OplusPlatform.h>
 #include <Library/PartialGoods.h>
 
 #include "AutoGen.h"
@@ -122,8 +123,9 @@ STATIC CHAR8 SpeedAddrBufCmdLine[MAX_IP_ADDR_BUF];
 STATIC CHAR8 *ResumeCmdLine = NULL;
 STATIC CHAR8 BootCpuCmdLine[BOOT_CPU_PARAM_LEN];
 
-/* Display command line related structures */
-#define MAX_DISPLAY_CMD_LINE 256
+/* Display command line related structures (stock SM8850 ABL uses 640 bytes;
+ * upstream 256 truncates/fails GetVariable with EFI_BUFFER_TOO_SMALL). */
+#define MAX_DISPLAY_CMD_LINE 1024
 STATIC CHAR8 DisplayCmdLine[MAX_DISPLAY_CMD_LINE];
 STATIC UINTN DisplayCmdLineLen = sizeof (DisplayCmdLine);
 
@@ -436,9 +438,12 @@ STATIC VOID GetDisplayCmdline (VOID)
 {
   EFI_STATUS Status;
 
+  ZeroMem (DisplayCmdLine, sizeof (DisplayCmdLine));
+  DisplayCmdLineLen = sizeof (DisplayCmdLine) - 1;
   Status = gRT->GetVariable ((CHAR16 *)L"DisplayPanelConfiguration",
                              &gQcomTokenSpaceGuid, NULL, &DisplayCmdLineLen,
                              DisplayCmdLine);
+  DisplayCmdLine[MAX_DISPLAY_CMD_LINE - 1] = '\0';
   DisplayCmdLineLen = sizeof (DisplayCmdLine);
   if (Status != EFI_SUCCESS) {
     DEBUG ((EFI_D_ERROR, "Unable to get Panel Config, %r\n", Status));
@@ -1156,6 +1161,10 @@ UpdateCmdLineParams (UpdateCmdLineParamList *Param, CHAR8 **FinalCmdLine,
     AsciiStrCatS (Dst, MaxCmdLineLen, Src);
   }
 
+  if (Param->OplusCmdLine != NULL && Param->OplusCmdLine[0] != '\0') {
+    AsciiStrCatS (Dst, MaxCmdLineLen, Param->OplusCmdLine);
+  }
+
   return EFI_SUCCESS;
 }
 CHAR8* RemoveSpace (CHAR8* param, UINT32 ParamLen)
@@ -1741,6 +1750,204 @@ UpdateDtbBootconfig (
 }
 #endif/*if TARGET_BOARD_TYPE_AUTO*/
 
+#define OPLUS_CMDLINE_BUF_SIZE 1024
+
+STATIC VOID
+AppendOplusParam (IN     CONST CHAR8 *ParamStr,
+                  IN     UINT32       HeaderVersion,
+                  IN OUT UINT32      *CmdLineLen,
+                  IN OUT UINT32      *BootConfigLen,
+                  IN OUT CHAR8       *OplusCmdLineBuf,
+                  IN     UINTN        OplusCmdLineBufSize)
+{
+  UINT32 ParamLen;
+  BOOLEAN BootConfigFlag;
+
+  if (ParamStr == NULL || ParamStr[0] == '\0') {
+    return;
+  }
+
+  ParamLen = (UINT32)AsciiStrLen (ParamStr);
+  BootConfigFlag = IsAndroidBootParam (ParamStr, ParamLen, HeaderVersion);
+  if (BootConfigFlag) {
+    ADD_PARAM_LEN (BootConfigFlag, ParamLen, *CmdLineLen, *BootConfigLen);
+    AddtoBootConfigList (BootConfigFlag, ParamStr, NULL,
+                         BootConfigListHead, ParamLen, 0);
+  } else {
+    if (AsciiStrLen (OplusCmdLineBuf) + ParamLen + 1 <= OplusCmdLineBufSize) {
+      AsciiStrCatS (OplusCmdLineBuf, OplusCmdLineBufSize, ParamStr);
+      *CmdLineLen += ParamLen;
+    } else {
+      DEBUG ((EFI_D_WARN, "OplusCmdLine: buffer full, dropping %a\n", ParamStr));
+    }
+  }
+}
+
+STATIC VOID
+AppendOplusBootArgs (IN     CONST CHAR8 *VBCmdLine,
+                     IN     BOOLEAN      Recovery,
+                     IN     BOOLEAN      HasUpstreamBootMode,
+                     IN     UINT32       HeaderVersion,
+                     IN OUT UINT32      *CmdLineLen,
+                     IN OUT UINT32      *BootConfigLen,
+                     IN OUT CHAR8       *OplusCmdLineBuf,
+                     IN     UINTN        OplusCmdLineBufSize)
+{
+  CHAR8 Buf[128];
+  CHAR8 Val[80];
+  UINT32 Project = OplusGetProject ();
+  BOOLEAN HasProjProto = OplusIsProjectProtocolAvailable ();
+  BOOLEAN RpmbEnabled = FALSE;
+  CONST CHAR8 *SecureTypeStr = NULL;
+  CONST CHAR8 *FtmStr = NULL;
+  UINT8 Nvid = 0;
+  UINT32 MdBufSize = 0;
+
+  /* 1. androidboot.prjname / oplusboot.prjname */
+  if (Project != 0) {
+    if (Project <= 0x20000U) {
+      AsciiSPrint (Buf, sizeof (Buf), " androidboot.prjname=%u", Project);
+      AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                        OplusCmdLineBuf, OplusCmdLineBufSize);
+      AsciiSPrint (Buf, sizeof (Buf), " oplusboot.prjname=%u", Project);
+      AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                        OplusCmdLineBuf, OplusCmdLineBufSize);
+    } else {
+      AsciiSPrint (Buf, sizeof (Buf), " androidboot.prjname=%x", Project);
+      AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                        OplusCmdLineBuf, OplusCmdLineBufSize);
+      AsciiSPrint (Buf, sizeof (Buf), " oplusboot.prjname=%x", Project);
+      AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                        OplusCmdLineBuf, OplusCmdLineBufSize);
+    }
+  }
+
+  /* 2. androidboot.mode (only if QCOM didn't already set charger/alarm/ffbm) & oplusboot.mode */
+  if (HasProjProto || Recovery) {
+    CONST CHAR8 *ModeStr =
+        HasProjProto ? OplusGetBootModeString () : "recovery";
+    if (Recovery && AsciiStrCmp (ModeStr, "recovery") != 0) {
+      ModeStr = "recovery";
+    }
+    if (!HasUpstreamBootMode) {
+      AsciiSPrint (Buf, sizeof (Buf), " androidboot.mode=%a", ModeStr);
+      AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                        OplusCmdLineBuf, OplusCmdLineBufSize);
+    }
+    AsciiSPrint (Buf, sizeof (Buf), " oplusboot.mode=%a", ModeStr);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+
+  /* 3. Hardware SKU */
+  if (OplusIsSkuSupported ()) {
+    UINT32 Sku = OplusGetHardwareSku ();
+    AsciiSPrint (Buf, sizeof (Buf), " androidboot.product.hardware.sku=%u", Sku);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+    AsciiSPrint (Buf, sizeof (Buf), " oplusboot.sku=%u", Sku);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+
+  /* 4. Chip ECID & Chip ID / oplusboot.serialno */
+  if (!EFI_ERROR (OplusGetChipSerialHex (Val, sizeof (Val), TRUE))) {
+    ToLower (Val);
+    AsciiSPrint (Buf, sizeof (Buf), " androidboot.chipecid=%a", Val);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  if (!EFI_ERROR (OplusGetChipSerialHex (Val, sizeof (Val), FALSE))) {
+    ToLower (Val);
+    AsciiSPrint (Buf, sizeof (Buf), " androidboot.chipid=%a", Val);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+    AsciiSPrint (Buf, sizeof (Buf), " oplusboot.serialno=%a", Val);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+
+  /* 5. Debug UART console & fstab variant */
+  if (OplusIsDebugConsoleEnabled ()) {
+    AppendOplusParam (" androidboot.console=ttyMSM0", HeaderVersion,
+                      CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  AsciiSPrint (Buf, sizeof (Buf), " androidboot.oplus.fstab=%a",
+               OplusGetFstabMode ());
+  AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                    OplusCmdLineBuf, OplusCmdLineBufSize);
+
+  /* 6. Truthful verifiedbootstate mirrored from real VBCmdLine */
+  if (VBCmdLine != NULL) {
+    CONST CHAR8 *Key = "androidboot.verifiedbootstate=";
+    CONST CHAR8 *Pos = AsciiStrStr (VBCmdLine, Key);
+    if (Pos != NULL) {
+      UINTN KeyLen = AsciiStrLen (Key);
+      UINTN Idx = 0;
+      Pos += KeyLen;
+      while (Pos[Idx] != '\0' && Pos[Idx] != ' ' && Pos[Idx] != '\n' &&
+             Idx < (sizeof (Val) - 1)) {
+        Val[Idx] = Pos[Idx];
+        Idx++;
+      }
+      Val[Idx] = '\0';
+      if (Idx > 0) {
+        AsciiSPrint (Buf, sizeof (Buf), " oplusboot.verifiedbootstate=%a", Val);
+        AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                          OplusCmdLineBuf, OplusCmdLineBufSize);
+      }
+    }
+  }
+
+  /* 7. Truthful RPMB, secure_type, and real AVB public key SHA-256 */
+  if (!EFI_ERROR (OplusGetRpmbEnabled (&RpmbEnabled))) {
+    AsciiSPrint (Buf, sizeof (Buf), " oplusboot.rpmb_enabled=%u",
+                 RpmbEnabled ? 1U : 0U);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  if (!EFI_ERROR (OplusGetSecureType (&SecureTypeStr)) &&
+      SecureTypeStr != NULL) {
+    AsciiSPrint (Buf, sizeof (Buf), " oplusboot.secure_type=%a", SecureTypeStr);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  if (OplusGetAvbPubKeySha256Hex (Val, sizeof (Val))) {
+    AsciiSPrint (Buf, sizeof (Buf), " oplus.avbkeysha256=%a", Val);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+
+  /* 8. FTM mode, NVID region, modem buffer size, escape mode, KASAN */
+  FtmStr = OplusGetFtmModeString ();
+  if (FtmStr != NULL) {
+    AsciiSPrint (Buf, sizeof (Buf), " oplus_ftm_mode.oplus_ftm_mode=%a", FtmStr);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  Nvid = OplusGetNvidRegion ();
+  if (Nvid != 0) {
+    AsciiSPrint (Buf, sizeof (Buf), " oplus_region=%u", (UINT32)Nvid);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  MdBufSize = OplusGetMdBufferSize ();
+  if (MdBufSize != 0) {
+    AsciiSPrint (Buf, sizeof (Buf), " oplusboot.md_buffersize=%u", MdBufSize);
+    AppendOplusParam (Buf, HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+  AppendOplusParam (OplusIsEscapeMode () ? " escape_mode=1" : " escape_mode=0",
+                    HeaderVersion, CmdLineLen, BootConfigLen,
+                    OplusCmdLineBuf, OplusCmdLineBufSize);
+  if (OplusGetKasanState () == 1U) {
+    AppendOplusParam (" kasan=on kasan.mode=sync kasan.fault=panic panic_on_taint=0x0",
+                      HeaderVersion, CmdLineLen, BootConfigLen,
+                      OplusCmdLineBuf, OplusCmdLineBufSize);
+  }
+}
+
 /*Update command line: appends boot information to the original commandline
  *that is taken from boot image header*/
 EFI_STATUS
@@ -1780,6 +1987,8 @@ UpdateCmdLine (BootParamlist *BootParamlistPtr,
   BOOLEAN BootConfigFlag = FALSE;
   CHAR8 UsbCompositionCmdline[COMPOSITION_CMDLINE_LEN]= "\0";
   CHAR8 DdrSizeStr[MAX_DDR_SIZE_STR] = "\0";
+  CHAR8 *OplusCmdLineBuf = NULL;
+  BOOLEAN HasUpstreamBootMode = FALSE;
   UINT64 FullDdrSize = 0;
 
   CONST CHAR8 *CmdLine = BootParamlistPtr->CmdLine;
@@ -2336,6 +2545,17 @@ UpdateCmdLine (BootParamlist *BootParamlistPtr,
   }
 #endif/*if TARGET_BOARD_TYPE_AUTO*/
 
+  HasUpstreamBootMode = ((FfbmStr && FfbmStr[0] != '\0') ||
+                         (BatteryStatus && IsChargingScreenEnable () && !Recovery) ||
+                         AlarmBoot);
+  OplusCmdLineBuf = AllocateZeroPool (OPLUS_CMDLINE_BUF_SIZE);
+  if (OplusCmdLineBuf != NULL) {
+    AppendOplusBootArgs (VBCmdLine, Recovery, HasUpstreamBootMode,
+                         HeaderVersion, &CmdLineLen, &BootConfigLen,
+                         OplusCmdLineBuf, OPLUS_CMDLINE_BUF_SIZE);
+    Param.OplusCmdLine = OplusCmdLineBuf;
+  }
+
   /* 1 extra byte for NULL */
   CmdLineLen += 1;
 
@@ -2402,6 +2622,11 @@ UpdateCmdLine (BootParamlist *BootParamlistPtr,
   }
 
   Status = UpdateCmdLineParams (&Param, FinalCmdLine, BootParamlistPtr);
+  if (OplusCmdLineBuf != NULL) {
+    FreePool (OplusCmdLineBuf);
+    OplusCmdLineBuf = NULL;
+    Param.OplusCmdLine = NULL;
+  }
   if (Status != EFI_SUCCESS) {
     return Status;
   }

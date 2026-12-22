@@ -37,6 +37,7 @@
 #include "UpdateDeviceTree.h"
 #include <Library/Board.h>
 #include <Library/BootLinux.h>
+#include <Library/OplusPlatform.h>
 #include <Library/PartitionTableUpdate.h>
 #include <Library/Rtic.h>
 // Variables to initialize board data
@@ -869,6 +870,76 @@ STATIC EFI_STATUS GetSoftSkuMatchDtb (DtInfo *CurDtbInfo,
   |     |               | OEMVariantId    | Y     | N    | 0       |
 */
 STATIC BOOLEAN
+FdtU32PropContains (CONST VOID *Fdt,
+                    INT32       RootOffset,
+                    CONST CHAR8 *PropName,
+                    UINT32      TargetVal)
+{
+  INT32 PropLen = 0;
+  CONST UINT32 *Cells = (CONST UINT32 *)fdt_getprop (Fdt, RootOffset,
+                                                     PropName, &PropLen);
+  INT32 Count;
+  INT32 Idx;
+
+  if (Cells == NULL || PropLen <= 0 || (PropLen % sizeof (UINT32)) != 0) {
+    return FALSE;
+  }
+
+  Count = PropLen / (INT32)sizeof (UINT32);
+  for (Idx = 0; Idx < Count; Idx++) {
+    UINT32 Val;
+    CopyMem (&Val, &Cells[Idx], sizeof (Val));
+    if (fdt32_to_cpu (Val) == TargetVal) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+STATIC UINT32
+GetOplusDtMatchVal (CONST VOID *Dtb, INT32 RootOffset)
+{
+  UINT32 MatchVal = 0;
+  UINT32 ProjectId;
+  UINT32 HwId;
+  UINT32 RegionId;
+  UINT32 GaugeId;
+
+  if (!OplusIsProjectProtocolAvailable ()) {
+    return 0;
+  }
+
+  ProjectId = OplusGetProject ();
+  HwId = OplusGetPcbVersion ();
+  RegionId = OplusGetRegion ();
+  GaugeId = OplusGetGdprRegionId ();
+  if (GaugeId == 0) {
+    GaugeId = (UINT32)OplusGetGaugeId ();
+  }
+
+  if (FdtU32PropContains (Dtb, RootOffset, "oplus,project-id", ProjectId)) {
+    MatchVal |= OPLUS_MATCH_PROJECT;
+  }
+  if (FdtU32PropContains (Dtb, RootOffset, "oplus,hw-id", HwId)) {
+    MatchVal |= OPLUS_MATCH_HW;
+  }
+  if (GaugeId != 0 &&
+      FdtU32PropContains (Dtb, RootOffset, "oplus,gauge-id", GaugeId)) {
+    MatchVal |= OPLUS_MATCH_GAUGE;
+  }
+  if (FdtU32PropContains (Dtb, RootOffset, "oplus,region-id", RegionId)) {
+    MatchVal |= OPLUS_MATCH_REGION;
+  }
+
+  if (MatchVal != 0) {
+    DEBUG ((EFI_D_VERBOSE,
+            "Oplus DTBO match=0x%x (proj=%u hw=%u gauge=%u region=%u)\n",
+            MatchVal, ProjectId, HwId, GaugeId, RegionId));
+  }
+  return MatchVal;
+}
+
+STATIC BOOLEAN
 ReadDtbFindMatch (DtInfo *CurDtbInfo, DtInfo *BestDtbInfo, UINT32 ExactMatch)
 {
   EFI_STATUS Status;
@@ -899,6 +970,7 @@ ReadDtbFindMatch (DtInfo *CurDtbInfo, DtInfo *BestDtbInfo, UINT32 ExactMatch)
   memset (&BestPmicInfo, 0, sizeof (PmicIdInfo));
   /*Ensure MatchVal to 0 initially*/
   CurDtbInfo->DtMatchVal = 0;
+  CurDtbInfo->OplusMatchVal = 0;
   RootOffset = fdt_path_offset (Dtb, "/");
   if (RootOffset < 0) {
     DEBUG ((EFI_D_ERROR, "Unable to locate root node\n"));
@@ -961,6 +1033,9 @@ ReadDtbFindMatch (DtInfo *CurDtbInfo, DtInfo *BestDtbInfo, UINT32 ExactMatch)
     DEBUG ((EFI_D_VERBOSE, "Board dt prop search failed.\n"));
     goto cleanup;
   }
+
+  /* Evaluate Oplus root-node match properties (project/hw/gauge/region). */
+  CurDtbInfo->OplusMatchVal = GetOplusDtMatchVal (Dtb, RootOffset);
 
   SoftSkuProp = (CONST CHAR8 *)fdt_getprop (Dtb, RootOffset, "qcom,softsku-id",
                                         &LenSoftSkuId);
@@ -1037,7 +1112,12 @@ ReadDtbFindMatch (DtInfo *CurDtbInfo, DtInfo *BestDtbInfo, UINT32 ExactMatch)
 
 cleanup:
   if (CurDtbInfo->DtMatchVal & BIT (ExactMatch)) {
-    if (BestDtbInfo->DtMatchVal < CurDtbInfo->DtMatchVal) {
+    if (BestDtbInfo->OplusMatchVal < CurDtbInfo->OplusMatchVal) {
+      gBS->CopyMem (BestDtbInfo, CurDtbInfo, sizeof (struct DtInfo));
+      FindBestMatch = TRUE;
+    } else if (BestDtbInfo->OplusMatchVal > CurDtbInfo->OplusMatchVal) {
+      FindBestMatch = FALSE;
+    } else if (BestDtbInfo->DtMatchVal < CurDtbInfo->DtMatchVal) {
       gBS->CopyMem (BestDtbInfo, CurDtbInfo, sizeof (struct DtInfo));
       FindBestMatch = TRUE;
     } else if (BestDtbInfo->DtMatchVal == CurDtbInfo->DtMatchVal) {

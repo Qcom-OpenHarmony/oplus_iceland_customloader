@@ -39,6 +39,7 @@
 #include <Library/DebugLib.h>
 #include <Library/DeviceInfo.h>
 #include <Library/LinuxLoaderLib.h>
+#include <Library/OplusPlatform.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/EFIQseecom.h>
@@ -468,6 +469,25 @@ KeyMasterSetRotAndBootState (KMRotAndBootState *BootState)
     return EFI_LOAD_ERROR;
   }
   DEBUG ((EFI_D_INFO, "KeyMasterSetRotAndBootState Set Boot State success\n"));
+
+#ifndef AUTO_VIRT_ABL
+  /* Truthful OplusSec RPMB boot_info update (non-fatal if TA unavailable). */
+  {
+    bool OplusSecDev = false;
+    EFI_STATUS OplusStatus;
+    if (IsSecureDevice (&OplusSecDev) != EFI_SUCCESS) {
+      OplusSecDev = false;
+    }
+    OplusStatus = OplusSetBootInfoToRpmb (OplusSecDev ? TRUE : FALSE,
+                                          BootState->IsUnlocked ? TRUE : FALSE,
+                                          OplusGetBootMode ());
+    if (EFI_ERROR (OplusStatus)) {
+      DEBUG ((EFI_D_WARN,
+              "KeyMasterSetRotAndBootState: OplusSetBootInfoToRpmb skipped (%r)\n",
+              OplusStatus));
+    }
+  }
+#endif
 
 #ifndef AUTO_VIRT_ABL
   /* Provide boot tamper state to TZ */

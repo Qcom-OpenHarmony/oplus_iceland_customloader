@@ -494,8 +494,8 @@ BoardPmicModel (UINT32 PmicDeviceIndex)
 
   Status = GetPmicInfo (PmicDeviceIndex, &pmic_info, &Revision);
   if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error getting pmic model info: %r\n", Status));
-    ASSERT (0);
+    DEBUG ((EFI_D_ERROR, "Error getting pmic model info: %r (skipping)\n", Status));
+    return 0;
   }
   DEBUG ((EFI_D_VERBOSE, "PMIC Model 0x%x: 0x%x\n", PmicDeviceIndex,
           pmic_info.PmicModel));
@@ -517,8 +517,8 @@ BoardPmicTarget (UINT32 PmicDeviceIndex)
 
   Status = GetPmicInfo (PmicDeviceIndex, &pmic_info, &Revision);
   if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error finding board pmic info: %r\n", Status));
-    ASSERT (0);
+    DEBUG ((EFI_D_ERROR, "Error finding board pmic info: %r (skipping)\n", Status));
+    return 0;
   }
 
   if (Revision == PMIC_EXT_VERSION) {
@@ -543,22 +543,28 @@ BoardPmicTarget (UINT32 PmicDeviceIndex)
 EFI_STATUS BoardInit (VOID)
 {
   EFI_STATUS Status;
-  EFIChipInfoModemType ModemType;
-  UINT32 DdrType;
+  EFIChipInfoModemType ModemType = 0;
+  UINT32 DdrType = 0;
   UINT32 BootDeviceType;
   EFI_SOFT_SKU_ID SKUId;
 
   Status = GetChipInfo (&platform_board_info, &ModemType);
-  if (EFI_ERROR (Status))
-    return Status;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN,
+            "BoardInit: ChipInfo unavailable (%r), skipping\n", Status));
+  }
 
   Status = GetPlatformInfo (&platform_board_info);
-  if (EFI_ERROR (Status))
-    return Status;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN,
+            "BoardInit: PlatformInfo unavailable (%r), skipping\n", Status));
+  }
 
   Status = BoardDdrType (&DdrType);
-  if (EFI_ERROR (Status))
-    return Status;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN,
+            "BoardInit: DDR info unavailable (%r), skipping\n", Status));
+  }
 
   BootDeviceType = CheckRootDeviceType ();
 
@@ -594,7 +600,7 @@ EFI_STATUS BoardInit (VOID)
   DEBUG ((EFI_D_VERBOSE, "SoftSKUId    : 0x%x\n",
           platform_board_info.SoftSkuId));
 
-  return Status;
+  return EFI_SUCCESS;
 }
 
 EFI_STATUS

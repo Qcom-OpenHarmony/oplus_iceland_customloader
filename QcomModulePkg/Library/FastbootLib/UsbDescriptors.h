@@ -88,7 +88,10 @@ extern EFI_USB_DEVICE_QUALIFIER_DESCRIPTOR DeviceQualifier;
 /* Fastboot String descriptors */
 extern EFI_USB_STRING_DESCRIPTOR *StrDescriptors[5];
 
-VOID
+EFI_STATUS
+FastbootGetSerialWithFallback (OUT CHAR8 *SerialBuf, IN UINTN Capacity);
+
+EFI_STATUS
 BuildDefaultDescriptors (OUT USB_DEVICE_DESCRIPTOR **DevDesc,
                          OUT VOID **Descriptors,
                          OUT USB_DEVICE_DESCRIPTOR **SSDevDesc,

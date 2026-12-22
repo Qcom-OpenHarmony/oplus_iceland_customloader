@@ -37,8 +37,6 @@
 
 [Sources]
 	LinuxLoader.c
-	hibernation/HibernationImageLoader.c
-	hibernation/Jumptokernel.s
 
 [Packages]
 	ArmPkg/ArmPkg.dec

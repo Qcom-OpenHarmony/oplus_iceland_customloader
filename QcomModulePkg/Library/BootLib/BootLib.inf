@@ -69,6 +69,9 @@
 	MenuKeysDetection.c
 	UnlockMenu.c
 	FastbootMenu.c
+	CustomGopGfx.c
+	CustomFont8x16.c
+	OplusPlatform.c
 	VerifiedBootMenu.c
 	PartitionTableUpdate.c
 	DeviceInfo.c
@@ -144,6 +147,8 @@
 
 [Protocols]
 	gEfiSimpleTextInputExProtocolGuid
+	gEfiSimpleTextInProtocolGuid
+	gEfiGraphicsOutputProtocolGuid
 	gEfiBlockIoProtocolGuid
 	gEfiLoadedImageProtocolGuid
 	gEfiDevicePathToTextProtocolGuid
@@ -171,6 +176,9 @@
 	gQcomRngProtocolGuid
 	gQcomMdtpProtocolGuid
 	gQcomScmProtocolGuid
+	gQcomQseecomProtocolGuid
+	gEfiHash2ProtocolGuid
+	gEfiHashAlgorithmSha256Guid
 	gEfiNandPartiGuidProtocolGuid
 	gEfiDDRGetInfoProtocolGuid
 	gEfiKernelProtocolGuid

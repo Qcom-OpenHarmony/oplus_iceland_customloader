@@ -39,6 +39,7 @@
 #include "libavb/libavb.h"
 #include <FastbootLib/FastbootCmds.h>
 #include <Library/MenuKeysDetection.h>
+#include <Library/OplusPlatform.h>
 #include <Library/VerifiedBootMenu.h>
 #include <Library/LEOEMCertificate.h>
 #include "AvbPopulateBccParams.h"
@@ -1914,6 +1915,18 @@ LoadImageAndAuthVB2 (BootInfo *Info, BOOLEAN HibernationResume,
   Data. IsUnlocked = AllowVerificationError;
   Data.PublicKeyLength = UserData->PublicKeyLen;
   Data.PublicKey = UserData->PublicKey;
+
+  if (UserData->PublicKeyLen > 0) {
+    AvbSHA256Ctx PubKeyCtx;
+    UINT8 *PubKeyDigest;
+    avb_sha256_init (&PubKeyCtx);
+    avb_sha256_update (&PubKeyCtx, (CONST uint8_t *)UserData->PublicKey,
+                       UserData->PublicKeyLen);
+    PubKeyDigest = avb_sha256_final (&PubKeyCtx);
+    OplusSetAvbPubKeySha256Hex (PubKeyDigest, AVB_SHA256_DIGEST_SIZE);
+  } else {
+    OplusSetAvbPubKeySha256Hex (NULL, 0);
+  }
 
   GUARD_OUT (GetOsVerAndSecPactchLevel (SlotData,
                                         BootImgHdr,

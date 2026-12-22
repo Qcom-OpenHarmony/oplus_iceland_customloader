@@ -91,8 +91,11 @@ BootStatsSetInitTimeStamp ()
       return;
     }
   }
-    BsImemAddress = SharedImemAddress + BS_INFO_OFFSET;
-    memset ((UINT64 *)BsImemAddress, 0, sizeof (UINT32) * BS_MAX);
+  if (!SharedImemAddress) {
+    return;
+  }
+  BsImemAddress = SharedImemAddress + BS_INFO_OFFSET;
+  memset ((UINT64 *)BsImemAddress, 0, sizeof (UINT32) * BS_MAX);
 }
 
 VOID

@@ -208,6 +208,8 @@ VOID ShutdownDevice (VOID)
 
   gRT->ResetSystem (EfiResetShutdown, Status, 0, NULL);
 
-  /* Flow never comes here and is fatal if it comes here.*/
-  ASSERT (0);
+  DEBUG ((EFI_D_ERROR, "ShutdownDevice: ResetSystem returned unexpectedly\n"));
+  while (TRUE) {
+    MicroSecondDelay (100000);
+  }
 }

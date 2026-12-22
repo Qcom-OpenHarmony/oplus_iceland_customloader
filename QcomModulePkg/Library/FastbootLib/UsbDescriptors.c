@@ -279,7 +279,100 @@ EFI_USB_STRING_DESCRIPTOR *StrDescriptors[5] = {
     (EFI_USB_STRING_DESCRIPTOR *)StrSerialDescriptor,
     (EFI_USB_STRING_DESCRIPTOR *)StrInterfaceDescriptor};
 
-VOID
+STATIC EFI_STATUS
+GetSerialFromUsbfnIo (OUT CHAR8 *Output, IN UINTN Capacity)
+{
+  EFI_USBFN_IO_PROTOCOL *Usb = NULL;
+  EFI_STATUS Status;
+  CHAR16 Value[64] = {0};
+  UINTN Bytes = sizeof (Value);
+  UINTN Count;
+  UINTN Index;
+  BOOLEAN Nonzero = FALSE;
+
+  if (Output == NULL || Capacity == 0) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Output[0] = '\0';
+
+  Status = gBS->LocateProtocol (&gEfiUsbfnIoProtocolGuid, NULL, (VOID **)&Usb);
+  if (EFI_ERROR (Status) || Usb == NULL || Usb->GetDeviceInfo == NULL) {
+    return EFI_ERROR (Status) ? Status : EFI_UNSUPPORTED;
+  }
+
+  Status = Usb->GetDeviceInfo (Usb, EfiUsbDeviceInfoSerialNumber, &Bytes, Value);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if (Bytes == 0 || Bytes > sizeof (Value) || (Bytes % sizeof (CHAR16)) != 0) {
+    return EFI_COMPROMISED_DATA;
+  }
+
+  Count = Bytes / sizeof (CHAR16);
+  if (Value[Count - 1] == 0) {
+    Count--;
+  }
+  if (Count == 0 || Count >= Capacity) {
+    return (Count == 0) ? EFI_NOT_FOUND : EFI_BUFFER_TOO_SMALL;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    CHAR16 Ch = Value[Index];
+    if (!((Ch >= '0' && Ch <= '9') || (Ch >= 'A' && Ch <= 'Z') ||
+          (Ch >= 'a' && Ch <= 'z') || Ch == '-' || Ch == '_' || Ch == '.')) {
+      return EFI_COMPROMISED_DATA;
+    }
+    if (Ch != '0') {
+      Nonzero = TRUE;
+    }
+  }
+  if (!Nonzero) {
+    return EFI_NOT_FOUND;
+  }
+
+  for (Index = 0; Index < Count; Index++) {
+    Output[Index] = (CHAR8)Value[Index];
+  }
+  Output[Count] = '\0';
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+FastbootGetSerialWithFallback (OUT CHAR8 *SerialBuf, IN UINTN Capacity)
+{
+  EFI_STATUS Status;
+  CONST CHAR8 *Fallback = "canoe-custom-fb";
+  UINTN FallbackLen;
+
+  if (SerialBuf == NULL || Capacity == 0) {
+    return EFI_INVALID_PARAMETER;
+  }
+  SerialBuf[0] = '\0';
+
+  Status = GetSerialFromUsbfnIo (SerialBuf, Capacity);
+  if (!EFI_ERROR (Status) && AsciiStrLen (SerialBuf) > 0) {
+    return EFI_SUCCESS;
+  }
+
+  Status = BoardSerialNum (SerialBuf, (UINT32)Capacity);
+  if (!EFI_ERROR (Status) && AsciiStrLen (SerialBuf) > 0) {
+    return EFI_SUCCESS;
+  }
+
+  DEBUG ((EFI_D_WARN,
+          "Fastboot: platform serial unavailable (%r), using fallback\n",
+          Status));
+  FallbackLen = AsciiStrLen (Fallback);
+  if (FallbackLen >= Capacity) {
+    FallbackLen = Capacity - 1;
+  }
+  CopyMem (SerialBuf, Fallback, FallbackLen);
+  SerialBuf[FallbackLen] = '\0';
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
 BuildDefaultDescriptors (OUT USB_DEVICE_DESCRIPTOR **DevDesc,
                          OUT VOID **Descriptors,
                          OUT USB_DEVICE_DESCRIPTOR **SSDevDesc,
@@ -290,37 +383,40 @@ BuildDefaultDescriptors (OUT USB_DEVICE_DESCRIPTOR **DevDesc,
   CHAR8 Str_UUID[UUID_STR_LEN];
   UINT32 i;
   EFI_STATUS Status;
+  UINTN SerialLen;
   VOID **TempDescs;
   VOID **TempSSDescs;
 
-  Status = BoardSerialNum (Str_UUID, sizeof (Str_UUID));
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error Finding board serial num: %x\n", Status));
-    return;
+  if (!DevDesc || !Descriptors || !SSDevDesc || !SSDescriptors) {
+    return EFI_INVALID_PARAMETER;
   }
 
-  /* Full UUID descriptor should be length 74, now it only
-   * works up to 62.
-   * The array members of StrSerialDescriptor is:
-   * sizeof(StrSerialDescriptor), USB_DESC_TYPE_STRING,
-   * '9', 0,
-   * 'a', 0,
-   * '1', 0,
-   * '8', 0,
-   * '9', 0,
-   * '9', 0,
-   * '1', 0,
-   */
-  if (((AsciiStrLen (Str_UUID) - 1) * 2 + 3) > (MAX_DESC_LEN - 1)) {
-    DEBUG ((EFI_D_ERROR, "Error the array index out of bounds\n"));
-    return;
-  }
+  *DevDesc = NULL;
+  *Descriptors = NULL;
+  *SSDevDesc = NULL;
+  *SSDescriptors = NULL;
 
-  StrSerialDescriptor[0] = AsciiStrLen (Str_UUID) * 2 + 2;
-  StrSerialDescriptor[1] = USB_DESC_TYPE_STRING;
-  for (i = 0; i < AsciiStrLen (Str_UUID); i++) {
-    StrSerialDescriptor[i * 2 + 2] = Str_UUID[i];
-    StrSerialDescriptor[i * 2 + 3] = 0;
+  ZeroMem (Str_UUID, sizeof (Str_UUID));
+  Status = FastbootGetSerialWithFallback (Str_UUID, sizeof (Str_UUID));
+  SerialLen = AsciiStrLen (Str_UUID);
+
+  /* Ensure USB string descriptor does not exceed MAX_DESC_LEN (2-byte hdr + UTF-16). */
+  if (EFI_ERROR (Status) || SerialLen == 0) {
+    DeviceDescriptor.StrSerialNumber = 0;
+    SSDeviceDescriptor.StrSerialNumber = 0;
+  } else {
+    UINTN MaxChars = (MAX_DESC_LEN - 2) / 2;
+    if (SerialLen > MaxChars) {
+      SerialLen = MaxChars;
+    }
+    DeviceDescriptor.StrSerialNumber = 3;
+    SSDeviceDescriptor.StrSerialNumber = 3;
+    StrSerialDescriptor[0] = (UINT8)(SerialLen * 2 + 2);
+    StrSerialDescriptor[1] = USB_DESC_TYPE_STRING;
+    for (i = 0; i < (UINT32)SerialLen; i++) {
+      StrSerialDescriptor[i * 2 + 2] = (UINT8)Str_UUID[i];
+      StrSerialDescriptor[i * 2 + 3] = 0;
+    }
   }
 
   *DevDesc = &DeviceDescriptor;
@@ -331,7 +427,7 @@ BuildDefaultDescriptors (OUT USB_DEVICE_DESCRIPTOR **DevDesc,
   if (TempDescs == NULL) {
     DEBUG (
         (EFI_D_ERROR, "Error Allocating memory for HS config descriptors\n"));
-    return;
+    return EFI_OUT_OF_RESOURCES;
   }
 
   TempSSDescs = AllocateZeroPool (NumCfg * sizeof (struct _SSCfgDescTree *));
@@ -339,8 +435,7 @@ BuildDefaultDescriptors (OUT USB_DEVICE_DESCRIPTOR **DevDesc,
     DEBUG (
         (EFI_D_ERROR, "Error Allocating memory for SS config descriptors\n"));
     FreePool (TempDescs);
-    TempDescs = NULL;
-    return;
+    return EFI_OUT_OF_RESOURCES;
   }
   for (Index = 0; Index < NumCfg; Index++) {
     TempDescs[Index] = &TotalConfigDescriptor;
@@ -350,4 +445,5 @@ BuildDefaultDescriptors (OUT USB_DEVICE_DESCRIPTOR **DevDesc,
   }
   *Descriptors = TempDescs;
   *SSDescriptors = TempSSDescs;
+  return EFI_SUCCESS;
 }

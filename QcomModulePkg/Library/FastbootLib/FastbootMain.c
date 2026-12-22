@@ -86,6 +86,9 @@ found at
 #include <Library/MenuKeysDetection.h>
 #include <Library/PcdLib.h>
 #include <Library/StackCanary.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
 #include <Library/UefiApplicationEntryPoint.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
@@ -102,6 +105,7 @@ found at
 /* Global fastboot data */
 static FastbootDeviceData Fbd;
 static USB_DEVICE_DESCRIPTOR_SET DescSet;
+static FASTBOOT_DIAG_INFO mDiagInfo;
 
 STATIC
 CONST
@@ -154,6 +158,28 @@ FastbootDeviceData *GetFastbootDeviceData (VOID)
   return &Fbd;
 }
 
+CONST FASTBOOT_DIAG_INFO *FastbootGetDiagInfo (VOID)
+{
+  return &mDiagInfo;
+}
+
+STATIC VOID
+SyncDiagToUi (VOID)
+{
+  CUSTOM_FB_UI_STATUS UiStatus;
+
+  ZeroMem (&UiStatus, sizeof (UiStatus));
+  UiStatus.FastbootReady = mDiagInfo.Ready;
+  UiStatus.UsbDevStatus = mDiagInfo.UsbDevStatus;
+  UiStatus.UsbFnStatus = mDiagInfo.UsbFnStatus;
+  UiStatus.UsbStartStatus = mDiagInfo.UsbStartStatus;
+  AsciiStrnCpyS (UiStatus.Serial, sizeof (UiStatus.Serial),
+                 mDiagInfo.Serial, sizeof (UiStatus.Serial) - 1);
+  AsciiStrnCpyS (UiStatus.StateText, sizeof (UiStatus.StateText),
+                 mDiagInfo.StateText, sizeof (UiStatus.StateText) - 1);
+  CustomFbUiSetStatus (&UiStatus);
+}
+
 /* Dummy function needed for event notification callback */
 STATIC VOID
 DummyNotify (IN EFI_EVENT Event, IN VOID *Context)
@@ -167,9 +193,10 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
   UINTN UsbSpeedDataSize;
   USB_DEVICE_DESCRIPTOR *DevDesc;
   USB_DEVICE_DESCRIPTOR *SSDevDesc;
-  VOID *Descriptors;
-  VOID *SSDescriptors;
-  EFI_EVENT UsbConfigEvt;
+  VOID *Descriptors = NULL;
+  VOID *SSDescriptors = NULL;
+  VOID *UsbFnCheck = NULL;
+  EFI_EVENT UsbConfigEvt = NULL;
   EFI_GUID UsbDeviceProtolGuid = {
       0xd9d9ce48,
       0x44b8,
@@ -185,30 +212,54 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
                                NULL, &InitUsbControllerGuid, &UsbConfigEvt);
   if (EFI_ERROR (Status)) {
     DEBUG (
-        (EFI_D_ERROR, "Usb controller init event not signaled: %r\n", Status));
-    return Status;
+        (EFI_D_WARN, "Usb controller init event not signaled: %r (continuing)\n",
+         Status));
   } else {
     gBS->SignalEvent (UsbConfigEvt);
     gBS->CloseEvent (UsbConfigEvt);
   }
 
-  /* Locate the USBFastboot  Protocol from DXE */
+  /* Probe EFI_USBFN_IO_PROTOCOL (diagnostic & serial identity source). */
+  mDiagInfo.UsbFnStatus = gBS->LocateProtocol (
+      &gEfiUsbfnIoProtocolGuid, NULL, &UsbFnCheck);
+  if (EFI_ERROR (mDiagInfo.UsbFnStatus)) {
+    DEBUG ((EFI_D_WARN, "EFI_USBFN_IO_PROTOCOL not found: %r\n",
+            mDiagInfo.UsbFnStatus));
+  } else {
+    DEBUG ((EFI_D_INFO, "EFI_USBFN_IO_PROTOCOL detected OK\n"));
+  }
+
+  /* Locate the USBFastboot (EFI_USB_DEVICE_PROTOCOL) Protocol from DXE */
   Status = gBS->LocateProtocol (&UsbDeviceProtolGuid, NULL,
                                 (VOID **)&Fbd.UsbDeviceProtocol);
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "couldnt find USB device protocol, exiting now"));
-    return Status;
+  mDiagInfo.UsbDevStatus = Status;
+  if (EFI_ERROR (Status) || Fbd.UsbDeviceProtocol == NULL) {
+    DEBUG ((EFI_D_ERROR, "Could not find USB device protocol: %r\n", Status));
+    mDiagInfo.UsbStartStatus = EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+    AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "USB DEV MISSING (%r)", mDiagInfo.UsbStartStatus);
+    return mDiagInfo.UsbStartStatus;
   }
 
   /* Register fastboot commands, allocate usb buffer*/
   Status = FastbootCmdsInit ();
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "couldnt init fastboot , exiting"));
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "Could not init fastboot cmds: %r\n", Status));
+    mDiagInfo.UsbStartStatus = Status;
+    AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "CMD INIT FAIL (%r)", Status);
     return Status;
   }
 
   /* Build the descriptor for fastboot */
-  BuildDefaultDescriptors (&DevDesc, &Descriptors, &SSDevDesc, &SSDescriptors);
+  Status = BuildDefaultDescriptors (&DevDesc, &Descriptors, &SSDevDesc, &SSDescriptors);
+  if (EFI_ERROR (Status) || DevDesc == NULL || SSDevDesc == NULL) {
+    DEBUG ((EFI_D_ERROR, "Failed to build USB descriptors: %r\n", Status));
+    mDiagInfo.UsbStartStatus = EFI_ERROR (Status) ? Status : EFI_DEVICE_ERROR;
+    AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "DESC FAIL (%r)", mDiagInfo.UsbStartStatus);
+    return mDiagInfo.UsbStartStatus;
+  }
   UsbSpeedDataSize = sizeof (UsbMaxSupportSpeed);
   Status = gRT->GetVariable ((CHAR16 *)L"UsbfnMaxSpeed",
                              &gQcomTokenSpaceGuid,
@@ -234,7 +285,10 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
   Status = Fbd.UsbDeviceProtocol->StartEx (&DescSet);
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR,
-            "Error start the usb device, cannot enter fastboot mode\n"));
+            "Error starting the usb device: %r\n", Status));
+    mDiagInfo.UsbStartStatus = Status;
+    AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "USB START FAIL (%r)", Status);
     return EFI_NOT_STARTED;
   }
 
@@ -243,7 +297,10 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
                                                           &Fbd.gRxBuffer);
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR,
-            "Error Allocate RX buffer, cannot enter fastboot mode\n"));
+            "Error Allocate RX buffer: %r\n", Status));
+    mDiagInfo.UsbStartStatus = Status;
+    AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "RX BUF FAIL (%r)", Status);
     return EFI_OUT_OF_RESOURCES;
   }
 
@@ -252,35 +309,53 @@ STATIC EFI_STATUS FastbootUsbDeviceStart (VOID)
                                                           &Fbd.gTxBuffer);
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR,
-            "Error Allocate TX buffer, cannot enter fastboot mode\n"));
+            "Error Allocate TX buffer: %r\n", Status));
+    mDiagInfo.UsbStartStatus = Status;
+    AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "TX BUF FAIL (%r)", Status);
     return EFI_OUT_OF_RESOURCES;
   }
 
+  mDiagInfo.UsbStartStatus = EFI_SUCCESS;
+  mDiagInfo.Ready = TRUE;
+  AsciiStrnCpyS (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "FASTBOOT READY", sizeof (mDiagInfo.StateText) - 1);
   DEBUG ((EFI_D_INFO, "Fastboot: Processing commands\n"));
 
-  return Status;
+  return EFI_SUCCESS;
 }
 
 /* API to stop USB device when booting to kernel, used for "fastboot boot" */
 EFI_STATUS
 FastbootUsbDeviceStop (VOID)
 {
-  EFI_STATUS Status;
+  EFI_STATUS Status = EFI_SUCCESS;
 
-  /* Free the Rx & Tx Buffers */
-  Status = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gTxBuffer);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Tx Buffer\n"));
-    return Status;
-  }
-  Status = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gRxBuffer);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Rx Buffer\n"));
-    return Status;
+  if (Fbd.UsbDeviceProtocol != NULL) {
+    if (Fbd.gTxBuffer != NULL) {
+      Status = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gTxBuffer);
+      if (EFI_ERROR (Status)) {
+        DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Tx Buffer: %r\n", Status));
+      }
+      Fbd.gTxBuffer = NULL;
+    }
+    if (Fbd.gRxBuffer != NULL) {
+      Status = Fbd.UsbDeviceProtocol->FreeTransferBuffer (Fbd.gRxBuffer);
+      if (EFI_ERROR (Status)) {
+        DEBUG ((EFI_D_ERROR, "Fastboot USB: Unable to free Rx Buffer: %r\n", Status));
+      }
+      Fbd.gRxBuffer = NULL;
+    }
   }
 
-  FreePool ((DescSet.Descriptors));
-  FreePool ((DescSet.SSDescriptors));
+  if (DescSet.Descriptors != NULL) {
+    FreePool (DescSet.Descriptors);
+    DescSet.Descriptors = NULL;
+  }
+  if (DescSet.SSDescriptors != NULL) {
+    FreePool (DescSet.SSDescriptors);
+    DescSet.SSDescriptors = NULL;
+  }
   return Status;
 }
 
@@ -353,7 +428,19 @@ EFI_STATUS HandleUsbEvents (VOID)
   UINTN PayloadSize;
 
   /* Look for Event from Usb device protocol */
-  Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload);
+  if (Fbd.UsbDeviceProtocol == NULL) {
+    return EFI_NOT_READY;
+  }
+  Msg = UsbDeviceEventNoEvent;
+  PayloadSize = sizeof (Payload);
+  Status = Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload);
+  if (EFI_ERROR (Status)) {
+    if (Status == EFI_NOT_READY) {
+      return EFI_SUCCESS;
+    }
+    DEBUG ((EFI_D_ERROR, "UsbDeviceProtocol->HandleEvent failed: %r\n", Status));
+    return Status;
+  }
   if (UsbDeviceEventDeviceStateChange == Msg) {
     if (UsbDeviceStateConnected == Payload.DeviceState) {
       DEBUG ((EFI_D_VERBOSE, "Fastboot Device connected\n"));
@@ -393,45 +480,136 @@ EFI_STATUS HandleUsbEvents (VOID)
 }
 
 /* Initialize and start fastboot */
+STATIC VOID
+FlushPendingTxBeforeStop (VOID)
+{
+  USB_DEVICE_EVENT Msg;
+  USB_DEVICE_EVENT_DATA Payload;
+  UINTN PayloadSize;
+  EFI_STATUS Status;
+  UINTN PollIdx;
+
+  if (Fbd.UsbDeviceProtocol == NULL ||
+      Fbd.UsbDeviceProtocol->HandleEvent == NULL) {
+    return;
+  }
+
+  /* Bounded wait (max ~250ms) so the host receives OKAY before USB Stop(). */
+  for (PollIdx = 0; PollIdx < 50U; PollIdx++) {
+    Msg = UsbDeviceEventNoEvent;
+    PayloadSize = sizeof (Payload);
+    ZeroMem (&Payload, sizeof (Payload));
+    Status = Fbd.UsbDeviceProtocol->HandleEvent (&Msg, &PayloadSize, &Payload);
+    if (EFI_ERROR (Status)) {
+      if (Status != EFI_NOT_READY) {
+        break;
+      }
+    } else if (Msg == UsbDeviceEventTransferNotification) {
+      if (USB_INDEX_TO_EP (Payload.TransferOutcome.EndpointIndex) == 1 &&
+          USB_INDEX_TO_EPDIR (Payload.TransferOutcome.EndpointIndex) ==
+              USB_ENDPOINT_DIRECTION_IN) {
+        break;
+      }
+    } else if (Msg == UsbDeviceEventDeviceStateChange &&
+               Payload.DeviceState == UsbDeviceStateDisconnected) {
+      break;
+    }
+    gBS->Stall (5000);
+  }
+}
+
 EFI_STATUS FastbootInitialize (VOID)
 {
   EFI_STATUS Status = EFI_SUCCESS;
+  EFI_STATUS UsbStatus = EFI_SUCCESS;
+  EFI_HANDLE PendingEfi = NULL;
 
   DEBUG ((EFI_D_INFO, "Fastboot Build Info: %a %a\n", __DATE__, __TIME__));
   BootStatsSetTimeStamp (BS_BL_START);
 
+  ZeroMem (&mDiagInfo, sizeof (mDiagInfo));
+  mDiagInfo.Ready = FALSE;
+  mDiagInfo.UsbDevStatus = EFI_NOT_READY;
+  mDiagInfo.UsbFnStatus = EFI_NOT_READY;
+  mDiagInfo.UsbStartStatus = EFI_NOT_READY;
+  AsciiStrnCpyS (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                 "INITIALIZING USB...", sizeof (mDiagInfo.StateText) - 1);
+  (VOID)FastbootGetSerialWithFallback (mDiagInfo.Serial,
+                                       sizeof (mDiagInfo.Serial));
+
+  /* Draw the custom GOP UI immediately so diagnostics are always visible. */
+  SyncDiagToUi ();
+  DisplayFastbootMenu ();
+
   /* Start the USB device enumeration */
-  Status = FastbootUsbDeviceStart ();
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "couldnt Start fastboot usb device, exiting"));
-    return Status;
+  UsbStatus = FastbootUsbDeviceStart ();
+  SyncDiagToUi ();
+  CustomFbUiRefreshStatus ();
+
+  if (EFI_ERROR (UsbStatus)) {
+    DEBUG ((EFI_D_ERROR,
+            "Fastboot USB start failed (%r); keeping UI + key menu alive\n",
+            UsbStatus));
+    WaitForExitKeysDetection ();
+    ExitMenuKeysDetection ();
+    FastbootUsbDeviceStop ();
+    return UsbStatus;
   }
 
-  DisplayFastbootMenu ();
   StoreRootDeviceType ();
-  /* Wait for USB events in tight loop */
+  /* Wait for USB events in loop while timer event handles hardware keys */
   while (1) {
     Status = HandleUsbEvents ();
     if (EFI_ERROR (Status) && (Status != EFI_ABORTED)) {
-      DEBUG ((EFI_D_ERROR, "Error, failed to handle USB event\n"));
+      DEBUG ((EFI_D_ERROR, "Error, failed to handle USB event: %r\n", Status));
+      mDiagInfo.Ready = FALSE;
+      AsciiSPrint (mDiagInfo.StateText, sizeof (mDiagInfo.StateText),
+                   "USB ERR (%r)", Status);
+      SyncDiagToUi ();
+      CustomFbUiRefreshStatus ();
       break;
     }
 
     if (FastbootFatal ()) {
-      DEBUG ((EFI_D_ERROR, "Continue detected, Exiting App...\n"));
+      DEBUG ((EFI_D_INFO, "Continue detected, Exiting App...\n"));
       break;
     }
   }
 
+  PendingEfi = FastbootTakePendingEfiImage ();
+  if (PendingEfi != NULL) {
+    FlushPendingTxBeforeStop ();
+  }
+
   /* Close the fastboot app and stop USB device */
   Status = FastbootCmdsUnInit ();
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "couldnt uninit fastboot\n"));
-    return Status;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "Could not uninit fastboot: %r\n", Status));
   }
 
   ExitMenuKeysDetection ();
 
-  Status = FastbootUsbDeviceStop ();
+  FastbootUsbDeviceStop ();
+
+  if (PendingEfi != NULL) {
+    UINTN ExitDataSize = 0;
+    CHAR16 *ExitData = NULL;
+    CHAR8 ErrBuf[96];
+
+    DEBUG ((EFI_D_INFO, "Fastboot: Starting chainloaded EFI 0x%p\n",
+            PendingEfi));
+    Status = gBS->StartImage (PendingEfi, &ExitDataSize, &ExitData);
+    if (ExitData != NULL) {
+      FreePool (ExitData);
+    }
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR, "Fastboot: Chainloaded EFI returned %r\n",
+              Status));
+      AsciiSPrint (ErrBuf, sizeof (ErrBuf), "EFI failed (%r)", Status);
+      CustomFbShowBootStatus (ErrBuf, TRUE);
+      gBS->Stall (1500000);
+    }
+  }
+
   return Status;
 }

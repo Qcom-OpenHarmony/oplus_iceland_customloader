@@ -1,35 +1,43 @@
-/* Copyright (c) 2016-2017, The Linux Foundation. All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are
- * met:
- * * Redistributions of source code must retain the above copyright
- *  notice, this list of conditions and the following disclaimer.
- *  * Redistributions in binary form must reproduce the above
- * copyright notice, this list of conditions and the following
- * disclaimer in the documentation and/or other materials provided
- *  with the distribution.
- *   * Neither the name of The Linux Foundation nor the names of its
- * contributors may be used to endorse or promote products derived
- * from this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED "AS IS" AND ANY EXPRESS OR IMPLIED
- * WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
- * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT
- * ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
- * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
- * BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
- * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
- * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
- * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-*/
+/*
+ * Custom Fastboot GOP UI interface.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
+ */
 
 #ifndef _FASTBOOTMENU_H_
 #define _FASTBOOTMENU_H_
 
+#include <Uefi.h>
+
+typedef struct {
+  BOOLEAN FastbootReady;
+  EFI_STATUS UsbDevStatus;
+  EFI_STATUS UsbFnStatus;
+  EFI_STATUS UsbStartStatus;
+  CHAR8 Serial[64];
+  CHAR8 StateText[64];
+} CUSTOM_FB_UI_STATUS;
+
+typedef enum {
+  CUSTOM_BOOT_ACTION_BOOT_NOW = 0,
+  CUSTOM_BOOT_ACTION_FASTBOOT = 1,
+} CUSTOM_BOOT_ACTION;
+
+/* Legacy public APIs kept for BootLib/FastbootLib compatibility */
 VOID DisplayFastbootMenu (VOID);
-EFI_STATUS
-UpdateFastbootOptionItem (UINT32 OptionItem, UINT32 *pLocation);
+EFI_STATUS UpdateFastbootOptionItem (UINT32 OptionItem, UINT32 *pLocation);
+
+/* Extended custom UI APIs */
+VOID CustomFbUiSetStatus (IN CONST CUSTOM_FB_UI_STATUS *StatusInfo);
+VOID CustomFbUiRefreshStatus (VOID);
+UINT32 CustomFbUiGetOptionCount (VOID);
+INTN CustomFbUiGetOptionAction (IN UINT32 OptionIndex);
+
+/* 5-second boot window UI & key prompt APIs */
+VOID CustomFbShowBootCountdown (IN UINT32 RemainingSec,
+                                IN UINT32 TotalMs,
+                                IN UINT32 ElapsedMs);
+VOID CustomFbShowBootStatus (IN CONST CHAR8 *StatusLine, IN BOOLEAN IsError);
+CUSTOM_BOOT_ACTION CustomFbWaitForBootKey (IN UINT32 TimeoutMs);
+EFI_STATUS CustomFbPollSingleKey (OUT UINT32 *ScanCodeOut, OUT CHAR16 *CharOut);
+
 #endif

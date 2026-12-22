@@ -1,467 +1,275 @@
 /*
- * Copyright (c) 2009, Google Inc.
- * All rights reserved.
+ * Custom Bootloader UEFI Application Entry Point
+ * Target: SM8850 (Canoe) / OnePlus Pad
  *
- * Copyright (c) 2009-2021, The Linux Foundation. All rights reserved.
+ * Key design goals:
+ *   1. ZERO GBL / efisp chainloading logic -> impossible to self-recurse.
+ *   2. 5-second GOP boot window on normal startup:
+ *        - Volume Down (SCAN_DOWN) -> enter Custom Fastboot immediately
+ *        - Power (SCAN_SUSPEND / '\r' / '\n', debounced) -> boot Android now
+ *        - Timeout (no input) -> continue booting Android OS directly
+ *   3. Oplus OEM boot-handoff compatibility (DTBO match, cmdline/bootconfig,
+ *      truthful AVB/Keymint/OplusSec RPMB status reporting).
+ *   4. Fault-tolerant optional protocol probing & fallback to Fastboot on error.
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are met:
- *     * Redistributions of source code must retain the above copyright
- *       notice, this list of conditions and the following disclaimer.
- *     * Redistributions in binary form must reproduce the above copyright
- *       notice, this list of conditions and the following disclaimer in the
- *       documentation and/or other materials provided with the distribution.
- *     * Neither the name of The Linux Foundation nor
- *       the names of its contributors may be used to endorse or promote
- *       products derived from this software without specific prior written
- *       permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
- * NON-INFRINGEMENT ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
- * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
- * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
- * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
- * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
- * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
- * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
- * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- *
- */
-
-/*
- * Changes from Qualcomm Technologies, Inc. are provided under the following license:
- * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 
 #include "AutoGen.h"
 #include "BootLinux.h"
 #include "BootStats.h"
-#include "KeyPad.h"
 #include "LinuxLoaderLib.h"
-#include <FastbootLib/FastbootMain.h>
-#include <Library/DeviceInfo.h>
-#include <Library/DrawUI.h>
-#include <Library/MemoryAllocationLib.h>
-#include <Library/PartitionTableUpdate.h>
-#include <Library/ShutdownServices.h>
-#include <Library/StackCanary.h>
 #include "Library/ThreadStack.h"
+#include <Protocol/EFIUsbDevice.h>
+#include <FastbootLib/FastbootMain.h>
+#include <Library/Board.h>
+#include <Library/CustomFbUiConfig.h>
+#include <Library/Debug.h>
+#include <Library/DebugLib.h>
+#include <Library/DeviceInfo.h>
+#include <Library/FastbootMenu.h>
 #include <Library/HypervisorMvCalls.h>
-#include <Library/UpdateCmdLine.h>
+#include <Library/OplusPlatform.h>
+#include <Library/PartitionTableUpdate.h>
+#include <Library/PrintLib.h>
+#include <Library/Recovery.h>
+#include <Library/StackCanary.h>
+#include <Library/TimerLib.h>
+#include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/EFICardInfo.h>
+#include <Protocol/EFIResetReason.h>
 
-#define MAX_APP_STR_LEN 64
-#define MAX_NUM_FS 10
 #define DEFAULT_STACK_CHK_GUARD 0xc0c0c0c0
+#define CUSTOM_BOOT_WINDOW_MS   5000U
 
-#if HIBERNATION_SUPPORT_NO_AES
-VOID BootIntoHibernationImage (BootInfo *Info,
-                               BOOLEAN *SetRotAndBootStateAndVBH);
-#endif
-
+/* Keep BootLib symbols that reference these globals happy. */
 BccParams_t BccParamsRecvdFromAVB = {{0}};
-STATIC BOOLEAN BootReasonAlarm = FALSE;
-STATIC BOOLEAN BootIntoFastboot = FALSE;
-STATIC BOOLEAN BootIntoRecovery = FALSE;
 UINT64 FlashlessBootImageAddr = 0;
 STATIC UINT32 BootDeviceType = EFI_MAX_FLASH_TYPE;
 
-// This function is used to Deactivate MDTP by entering recovery UI
-STATIC EFI_STATUS MdtpDisable (VOID)
+BOOLEAN
+IsABRetryCountUpdateRequired (VOID)
 {
-  BOOLEAN MdtpActive = FALSE;
-  EFI_STATUS Status = EFI_SUCCESS;
-  QCOM_MDTP_PROTOCOL *MdtpProtocol;
-
-  if (FixedPcdGetBool (EnableMdtpSupport)) {
-    Status = IsMdtpActive (&MdtpActive);
-
-    if (EFI_ERROR (Status))
-      return Status;
-
-    if (MdtpActive) {
-      Status = gBS->LocateProtocol (&gQcomMdtpProtocolGuid, NULL,
-                                    (VOID **)&MdtpProtocol);
-      if (EFI_ERROR (Status)) {
-        DEBUG ((EFI_D_ERROR, "Failed to locate MDTP protocol, Status=%r\n",
-                Status));
-        return Status;
-      }
-      /* Perform Local Deactivation of MDTP */
-      Status = MdtpProtocol->MdtpDeactivate (MdtpProtocol, FALSE);
-    }
-  }
-
-  return Status;
-}
-
-STATIC UINT8
-GetRebootReason (UINT32 *ResetReason)
-{
-  EFI_RESETREASON_PROTOCOL *RstReasonIf;
-  EFI_STATUS Status;
-
-  Status = gBS->LocateProtocol (&gEfiResetReasonProtocolGuid, NULL,
-                                (VOID **)&RstReasonIf);
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error locating the reset reason protocol\n"));
-    return Status;
-  }
-
-  RstReasonIf->GetResetReason (RstReasonIf, ResetReason, NULL, NULL);
-  if (RstReasonIf->Revision >= EFI_RESETREASON_PROTOCOL_REVISION)
-    RstReasonIf->ClearResetReason (RstReasonIf);
-  return Status;
-}
-
-STATIC VOID
-SetDefaultAudioFw ()
-{
-  CHAR8 AudioFW[MAX_AUDIO_FW_LENGTH];
-  STATIC CHAR8* Src;
-  STATIC CHAR8* AUDIOFRAMEWORK;
-  STATIC UINT32 Length;
-  EFI_STATUS Status;
-
-  /* Update Audio framework if
-   * devmem Src is empty
-   * devmem Src is empty or not same as default.
-  */
-
-  AUDIOFRAMEWORK = GetAudioFw ();
-  if (AUDIOFRAMEWORK == NULL) {
-     DEBUG ((EFI_D_ERROR, "AUDIOFRAMEWORK is NULL\n"));
-     return;
-  }
-
-  if (AsciiStrLen (AUDIOFRAMEWORK) > 0) {
-  Status = ReadAudioFrameWork (&Src, &Length);
-    if (Status == EFI_SUCCESS) {
-      if ((AsciiStrLen (Src) == 0)) {
-          AsciiStrnCpyS (AudioFW, MAX_AUDIO_FW_LENGTH, AUDIOFRAMEWORK,
-          AsciiStrLen (AUDIOFRAMEWORK));
-          StoreAudioFrameWork (AudioFW, AsciiStrLen (AUDIOFRAMEWORK));
-        }
-      }
-    }
-}
-
-BOOLEAN IsABRetryCountUpdateRequired (VOID)
-{
- BOOLEAN BatteryStatus;
-
- /* Check power off charging */
- TargetPauseForBatteryCharge (&BatteryStatus);
-
- /* Do not decrement bootable retry count in below states:
- * fastboot, fastbootd, charger, recovery
- */
- if ((BatteryStatus &&
- IsChargingScreenEnable ()) ||
- BootIntoFastboot ||
- BootIntoRecovery) {
+  /* Avoid unintended A/B slot decrement during custom loader testing/boot. */
   return FALSE;
- }
-  return TRUE;
 }
 
-/**
-  This function is used to check for boot type:
-    FlashlessBoot, NetworkBoot, Fastboot.
- **/
-
-UINT32 GetBootDeviceType ()
+UINT32
+GetBootDeviceType (VOID)
 {
-  UINTN  DataSize = sizeof (BootDeviceType);
-  EFI_STATUS Status = EFI_SUCCESS;
+  UINTN DataSize = sizeof (BootDeviceType);
+  EFI_STATUS Status;
 
   if (BootDeviceType == EFI_MAX_FLASH_TYPE) {
-    Status = gRT->GetVariable (L"SharedImemBootCfgVal",
-               &gQcomTokenSpaceGuid, NULL, &DataSize, &BootDeviceType);
-    if (Status != EFI_SUCCESS) {
-        DEBUG ((EFI_D_ERROR, "Failed to get boot device type, %r\n", Status));
+    Status = gRT->GetVariable (
+        L"SharedImemBootCfgVal", &gQcomTokenSpaceGuid, NULL, &DataSize,
+        &BootDeviceType);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_WARN,
+              "CustomBL: SharedImemBootCfgVal unavailable (%r), skipping\n",
+              Status));
     }
   }
 
   return BootDeviceType;
 }
 
-/**
-  Linux Loader Application EntryPoint
+STATIC EFI_STATUS
+TryGetRebootReason (OUT UINT32 *ResetReason)
+{
+  EFI_RESETREASON_PROTOCOL *RstReasonIf = NULL;
+  EFI_STATUS Status;
 
-  @param[in] ImageHandle    The firmware allocated handle for the EFI image.
-  @param[in] SystemTable    A pointer to the EFI System Table.
+  if (ResetReason == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  *ResetReason = NORMAL_MODE;
 
-  @retval EFI_SUCCESS       The entry point is executed successfully.
-  @retval other             Some error occurs when executing this entry point.
+  Status = gBS->LocateProtocol (&gEfiResetReasonProtocolGuid, NULL,
+                                (VOID **)&RstReasonIf);
+  if (EFI_ERROR (Status) || RstReasonIf == NULL ||
+      RstReasonIf->GetResetReason == NULL) {
+    DEBUG ((EFI_D_WARN,
+            "CustomBL: ResetReason protocol unavailable (%r), defaulting NORMAL\n",
+            Status));
+    return Status;
+  }
 
- **/
+  Status = RstReasonIf->GetResetReason (RstReasonIf, ResetReason, NULL, NULL);
+  if (!EFI_ERROR (Status) &&
+      RstReasonIf->Revision >= EFI_RESETREASON_PROTOCOL_REVISION &&
+      RstReasonIf->ClearResetReason != NULL) {
+    (VOID)RstReasonIf->ClearResetReason (RstReasonIf);
+  }
+  return Status;
+}
 
-EFI_STATUS EFIAPI  __attribute__ ( (no_sanitize ("safe-stack")))
+EFI_STATUS EFIAPI __attribute__ ((no_sanitize ("safe-stack")))
 LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
   EFI_STATUS Status;
-  UINT32 BootReason = NORMAL_MODE;
-  UINT32 KeyPressed = SCAN_NULL;
-  /* SilentMode Boot */
-  CHAR8 SilentBootMode = NON_SILENT_MODE;
-  /* MultiSlot Boot */
-  BOOLEAN MultiSlotBoot = FALSE;
-  /* Flashless Boot */
-  BOOLEAN FlashlessBoot = FALSE;
   EFI_MEM_CARDINFO_PROTOCOL *CardInfo = NULL;
-  /* set ROT, BootState and VBH only once per boot*/
-  BOOLEAN SetRotAndBootStateAndVBH = FALSE;
-  BOOLEAN FDRDetected = FALSE;
+  BOOLEAN MultiSlotBoot = FALSE;
+  BOOLEAN BootIntoFastboot = FALSE;
+  BOOLEAN BootIntoRecovery = FALSE;
+  BOOLEAN BootReasonAlarm = FALSE;
+  BOOLEAN StorageReady = FALSE;
+  UINT32 BootReason = NORMAL_MODE;
+  UINT8 SilentBootMode = NON_SILENT_MODE;
+  CHAR8 ErrBuf[96];
 
-  DEBUG ((EFI_D_INFO, "Loader Build Info: %a %a\n", __DATE__, __TIME__));
-  DEBUG ((EFI_D_VERBOSE, "LinuxLoader Load Address to debug ABL: 0x%llx\n",
-         (UINTN)LinuxLoaderEntry & (~ (0xFFF))));
-  DEBUG ((EFI_D_VERBOSE, "LinuxLoaderEntry Address: 0x%llx\n",
-         (UINTN)LinuxLoaderEntry));
+  DEBUG ((EFI_D_INFO, "CustomBootloader Build Info: %a %a\n", __DATE__, __TIME__));
+  DEBUG ((EFI_D_INFO, "CustomBootloader Entry: 0x%llx (anti-loop, 5s prompt)\n",
+          (UINTN)LinuxLoaderEntry));
 
   BootStatsSetInitTimeStamp ();
 
   Status = InitThreadUnsafeStack ();
-
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Unable to Allocate memory for Unsafe Stack: %r\n",
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN,
+            "CustomBL: InitThreadUnsafeStack failed (%r), continuing\n",
             Status));
-    goto stack_guard_update_default;
   }
 
   StackGuardChkSetup ();
-
   BootStatsSetTimeStamp (BS_BL_START);
 
-  /* Check if memory card is present; goto flashless if not */
-  Status = gBS->LocateProtocol (&gEfiMemCardInfoProtocolGuid, NULL,
-                                  (VOID **)&CardInfo);
+  Status = gBS->LocateProtocol (
+      &gEfiMemCardInfoProtocolGuid, NULL, (VOID **)&CardInfo);
   if (EFI_ERROR (Status)) {
-    FlashlessBootImageAddr = BASE_ADDRESS;
-    FlashlessBoot = TRUE;
-    /* In flashless boot avoid all access to secondary storage during boot */
-    goto flashless_boot;
-  }
-
-  // Initialize verified boot & Read Device Info
-  Status = DeviceInfoInit ();
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Initialize the device info failed: %r\n", Status));
-    goto stack_guard_update_default;
-  }
-
-  Status = EnumeratePartitions ();
-
-  if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "LinuxLoader: Could not enumerate partitions: %r\n",
+    DEBUG ((EFI_D_WARN,
+            "CustomBL: MemCardInfo protocol missing (%r), forcing Fastboot\n",
             Status));
-    goto stack_guard_update_default;
-  }
-
-  UpdatePartitionEntries ();
-  /*Check for multislot boot support*/
-  MultiSlotBoot = PartitionHasMultiSlot ((CONST CHAR16 *)L"boot");
-  if (MultiSlotBoot) {
-    DEBUG ((EFI_D_VERBOSE, "Multi Slot boot is supported\n"));
-    FindPtnActiveSlot ();
-  }
-
-  DetectSDCardAndMountFAT();
-
-  Status = GetKeyPress (&KeyPressed);
-  if (Status == EFI_SUCCESS) {
-    if (KeyPressed == SCAN_DOWN)
-      BootIntoFastboot = TRUE;
-    if (KeyPressed == SCAN_UP)
-      BootIntoRecovery = TRUE;
-    if (KeyPressed == SCAN_ESC)
-      RebootDevice (EMERGENCY_DLOAD);
-  } else if (Status == EFI_DEVICE_ERROR) {
-    DEBUG ((EFI_D_ERROR, "Error reading key status: %r\n", Status));
-    goto stack_guard_update_default;
-  }
-
-  SetDefaultAudioFw ();
-
-  // check for reboot mode
-  Status = GetRebootReason (&BootReason);
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Failed to get Reboot reason: %r\n", Status));
-    goto stack_guard_update_default;
-  }
-
-  switch (BootReason) {
-  case FASTBOOT_MODE:
     BootIntoFastboot = TRUE;
-    break;
-  case RECOVERY_MODE:
-    BootIntoRecovery = TRUE;
-    break;
-  case ALARM_BOOT:
-    BootReasonAlarm = TRUE;
-    break;
-  case DM_VERITY_ENFORCING:
-    // write to device info
-    Status = EnableEnforcingMode (TRUE);
-    if (Status != EFI_SUCCESS)
-      goto stack_guard_update_default;
-    break;
-  case DM_VERITY_LOGGING:
-    /* Disable MDTP if it's Enabled through Local Deactivation */
-    Status = MdtpDisable ();
-    if (EFI_ERROR (Status) && Status != EFI_NOT_FOUND) {
-      DEBUG ((EFI_D_ERROR, "MdtpDisable Returned error: %r\n", Status));
-      goto stack_guard_update_default;
+  } else {
+    StorageReady = TRUE;
+    Status = DeviceInfoInit ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_WARN,
+              "CustomBL: DeviceInfoInit failed (%r), continuing\n", Status));
     }
-    // write to device info
-    Status = EnableEnforcingMode (FALSE);
-    if (Status != EFI_SUCCESS)
-      goto stack_guard_update_default;
 
-    break;
-  case DM_VERITY_KEYSCLEAR:
-    Status = ResetDeviceState ();
-    if (Status != EFI_SUCCESS) {
-      DEBUG ((EFI_D_ERROR, "VB Reset Device State error: %r\n", Status));
-      goto stack_guard_update_default;
-    }
-    break;
-  case SILENT_MODE:
-    SilentBootMode = SILENT_MODE;
-    break;
-  case NON_SILENT_MODE:
-    SilentBootMode = NON_SILENT_MODE;
-    break;
-  case FORCED_SILENT:
-    SilentBootMode = FORCED_SILENT;
-    break;
-  case FORCED_NON_SILENT:
-    SilentBootMode = FORCED_NON_SILENT;
-    break;
-  default:
-    if (BootReason != NORMAL_MODE) {
-      DEBUG ((EFI_D_ERROR,
-             "Boot reason: 0x%x not handled, defaulting to Normal Boot\n",
-             BootReason));
-    }
-    break;
-  }
-
-  Status = RecoveryInit (&BootIntoRecovery);
-  if (Status != EFI_SUCCESS)
-    DEBUG ((EFI_D_VERBOSE, "RecoveryInit failed ignore: %r\n", Status));
-
-   if (BootIntoRecovery) {
-    Status = DetectFDR (&FDRDetected);
-    if (Status != EFI_SUCCESS) {
-      DEBUG ((EFI_D_ERROR, "DetectFDR failed: %r\n", Status));
-    }
-    if (FDRDetected) {
-      DEBUG ((EFI_D_INFO, "LinuxloaderEntry: FDRDetected\n"));
-      Status = SetFDRFlag ();
-      if (Status != EFI_SUCCESS) {
-        DEBUG ((EFI_D_ERROR, "SetFDRFlag failed: %r\n", Status));
+    Status = EnumeratePartitions ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_WARN,
+              "CustomBL: EnumeratePartitions failed (%r), forcing Fastboot\n",
+              Status));
+      BootIntoFastboot = TRUE;
+    } else {
+      UpdatePartitionEntries ();
+      MultiSlotBoot = PartitionHasMultiSlot ((CONST CHAR16 *)L"boot");
+      if (MultiSlotBoot) {
+        FindPtnActiveSlot ();
       }
     }
   }
 
-flashless_boot:
-  /* Populate board data required for fastboot, dtb selection and cmd line */
+  Status = TryGetRebootReason (&BootReason);
+  if (!EFI_ERROR (Status)) {
+    switch (BootReason) {
+    case FASTBOOT_MODE:
+      BootIntoFastboot = TRUE;
+      break;
+    case RECOVERY_MODE:
+      BootIntoRecovery = TRUE;
+      break;
+    case ALARM_BOOT:
+      BootReasonAlarm = TRUE;
+      break;
+    case SILENT_MODE:
+      SilentBootMode = SILENT_MODE;
+      break;
+    case NON_SILENT_MODE:
+      SilentBootMode = NON_SILENT_MODE;
+      break;
+    case FORCED_SILENT:
+      SilentBootMode = FORCED_SILENT;
+      break;
+    case FORCED_NON_SILENT:
+      SilentBootMode = FORCED_NON_SILENT;
+      break;
+    default:
+      break;
+    }
+  }
+
+  if (StorageReady && !BootIntoFastboot) {
+    Status = RecoveryInit (&BootIntoRecovery);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_VERBOSE, "CustomBL: RecoveryInit ignored (%r)\n", Status));
+    }
+
+    /* Match stock ABL (0x59f4-0x5a18): sync Oplus boot mode to recovery (1). */
+    if (BootIntoRecovery && OplusGetBootMode () != 34U) {
+      DEBUG ((EFI_D_INFO,
+              "CustomBL: Syncing Oplus boot mode to recovery (1)\n"));
+      OplusSetBootMode (1U);
+    }
+  }
+
   Status = BoardInit ();
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error finding board information: %r\n", Status));
-    return Status;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN,
+            "CustomBL: BoardInit incomplete (%r), continuing\n", Status));
   }
 
-  DEBUG ((EFI_D_INFO, "KeyPress:%u, BootReason:%u\n", KeyPressed, BootReason));
-  DEBUG ((EFI_D_INFO, "Fastboot=%d, Recovery:%d\n",
-                                          BootIntoFastboot, BootIntoRecovery));
-  DEBUG ((EFI_D_INFO, "SilentBoot Mode:%u\n", SilentBootMode));
   if (!GetVmData ()) {
-    DEBUG ((EFI_D_ERROR, "VM Hyp calls not present\n"));
+    DEBUG ((EFI_D_INFO, "CustomBL: VM Hyp calls not present\n"));
   }
 
-  if (DetectSDCardAndMountFAT() == EFI_SUCCESS) {
-    BootInfo SdBootInfo = {0};
-    SdBootInfo.MultiSlotBoot = FALSE;
-    SdBootInfo.BootIntoRecovery = TRUE;
+#ifdef CUSTOM_FB_ONLY
+  BootIntoFastboot = TRUE;
+#endif
 
-    Status = LoadImageAndAuth (&SdBootInfo, FALSE, SetRotAndBootStateAndVBH
+  if (!BootIntoFastboot) {
+    CUSTOM_BOOT_ACTION Action = CustomFbWaitForBootKey (CUSTOM_BOOT_WINDOW_MS);
+    if (Action == CUSTOM_BOOT_ACTION_FASTBOOT) {
+      DEBUG ((EFI_D_INFO, "CustomBL: VOL- pressed -> entering Fastboot\n"));
+      BootIntoFastboot = TRUE;
+    } else {
+      BootInfo Info;
+      ZeroMem (&Info, sizeof (Info));
+      Info.MultiSlotBoot = MultiSlotBoot;
+      Info.BootIntoRecovery = BootIntoRecovery;
+      Info.BootReasonAlarm = BootReasonAlarm;
+      Info.FlashlessBoot = FALSE;
+      Info.SilentBootMode = SilentBootMode;
+
+      CustomFbShowBootStatus (
+          BootIntoRecovery ? CUSTOM_BOOT_REC_TEXT : CUSTOM_BOOT_NOW_TEXT,
+          FALSE);
+      DEBUG ((EFI_D_INFO,
+              "CustomBL: Loading Android (multi_slot=%d recovery=%d)\n",
+              MultiSlotBoot, BootIntoRecovery));
+
+      Status = LoadImageAndAuth (&Info, FALSE, FALSE
 #ifndef USE_DUMMY_BCC
-                               , &BccParamsRecvdFromAVB
+                                 , &BccParamsRecvdFromAVB
 #endif
-                              );
-    if (Status == EFI_SUCCESS) {
-      BootLinux (&SdBootInfo);
+                                );
+      if (Status == EFI_SUCCESS) {
+        Status = BootLinux (&Info);
+      }
+
+      /* Any load/boot failure falls back cleanly to Fastboot (zero boot loop). */
+      DEBUG ((EFI_D_ERROR,
+              "CustomBL: Android boot failed (%r), falling back to Fastboot\n",
+              Status));
+      AsciiSPrint (ErrBuf, sizeof (ErrBuf),
+                   "Boot failed (%r) -> Fastboot", Status);
+      CustomFbShowBootStatus (ErrBuf, TRUE);
+      MicroSecondDelay (1500000);
     }
-
-    DisableSdCard();
   }
 
-  if (BootIntoFastboot) {
-      goto fastboot;
-  }
-  else {
-    BootInfo Info = {0};
-    Info.MultiSlotBoot = MultiSlotBoot;
-    Info.BootIntoRecovery = BootIntoRecovery;
-    Info.BootReasonAlarm = BootReasonAlarm;
-    Info.FlashlessBoot = FlashlessBoot;
-    Info.SilentBootMode = SilentBootMode;
-  #if HIBERNATION_SUPPORT_NO_AES
-    BootIntoHibernationImage (&Info, &SetRotAndBootStateAndVBH);
-  #endif
-    Status = LoadImageAndAuth (&Info, FALSE, SetRotAndBootStateAndVBH
-  #ifndef USE_DUMMY_BCC
-                               , &BccParamsRecvdFromAVB
-  #endif
-                              );
-    if (Status != EFI_SUCCESS) {
-      DEBUG ((EFI_D_ERROR, "LoadImageAndAuth failed: %r\n", Status));
-#ifdef ENABLE_FASTBOOT_IF_LOADAUTH_FAIL
-      if (!HandleCurrentSlotAttribute ()) {
-        goto fastboot;
-      }
-
-      if (IsExistBootablePartition () == TRUE) {
-        RebootDevice (BootReason);
-      }
-      else {
-        goto fastboot;
-      }
-#else
-      goto fastboot;
-#endif
-    }
-
-    BootLinux (&Info);
-  }
-
-fastboot:
-#ifdef AUTO_VIRT_ABL
-  DEBUG ((EFI_D_INFO, "Rebooting the device.\n"));
-  RebootDevice (NORMAL_MODE);
-#endif
-  if (FlashlessBoot) {
-    DEBUG ((EFI_D_ERROR, "No fastboot support for flashless chipsets,"
-                               " Infinte loop\n"));
-    while (1);
-  }
-  DEBUG ((EFI_D_INFO, "Launching fastboot\n"));
+  /* Enter Fastboot (no GBL / efisp chainloading). */
+  DEBUG ((EFI_D_INFO, "CustomBL: Entering FastbootInitialize()\n"));
   Status = FastbootInitialize ();
   if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "Failed to Launch Fastboot App: %d\n", Status));
-    goto stack_guard_update_default;
+    DEBUG ((EFI_D_ERROR, "CustomBL: FastbootInitialize returned %r\n", Status));
   }
 
-stack_guard_update_default:
-  /*Update stack check guard with defualt value then return*/
   __stack_chk_guard = DEFAULT_STACK_CHK_GUARD;
-
   DeInitThreadUnsafeStack ();
 
   return Status;

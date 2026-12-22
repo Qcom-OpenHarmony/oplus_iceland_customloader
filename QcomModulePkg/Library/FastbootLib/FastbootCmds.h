@@ -189,6 +189,7 @@ VOID
 DataReady (IN UINT64 Size, IN VOID *Data);
 
 BOOLEAN FastbootFatal (VOID);
+EFI_HANDLE FastbootTakePendingEfiImage (VOID);
 VOID PartitionDump (VOID);
 
 VOID *FastbootDloadBuffer (VOID);

@@ -52,7 +52,17 @@ typedef struct FasbootDevice {
   VOID *gTxBuffer;
 } FastbootDeviceData;
 
+typedef struct {
+  BOOLEAN Ready;
+  EFI_STATUS UsbDevStatus;
+  EFI_STATUS UsbFnStatus;
+  EFI_STATUS UsbStartStatus;
+  CHAR8 Serial[64];
+  CHAR8 StateText[64];
+} FASTBOOT_DIAG_INFO;
+
 FastbootDeviceData *GetFastbootDeviceData (VOID);
+CONST FASTBOOT_DIAG_INFO *FastbootGetDiagInfo (VOID);
 EFI_STATUS HandleUsbEvents (VOID);
 EFI_STATUS FastbootUsbDeviceStop (VOID);
 EFI_STATUS FastbootInitialize (VOID);

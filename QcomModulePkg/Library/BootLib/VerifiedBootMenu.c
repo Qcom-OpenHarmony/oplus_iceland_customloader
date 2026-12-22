@@ -78,6 +78,8 @@
 #include <Library/BootLinux.h>
 #include <Protocol/EFIVerifiedBoot.h>
 #include <Uefi.h>
+#include <Library/CustomFbUiConfig.h>
+#include <Library/FastbootMenu.h>
 
 #define FINGERPRINT_LINE_LEN 16
 #define FINGERPRINT_FORMATED_LINE_LEN FINGERPRINT_LINE_LEN + 5
@@ -647,6 +649,15 @@ DisplayVerifiedBootMenu (DISPLAY_MENU_TYPE Type)
 
   if (!Is_VERIFIED_BOOT_2 ()) {
     return EFI_UNSUPPORTED;
+  }
+
+  if (Type == DISPLAY_MENU_ORANGE || Type == DISPLAY_MENU_YELLOW ||
+      Type == DISPLAY_MENU_EIO) {
+    DEBUG ((EFI_D_INFO,
+            "CustomBL: VerifiedBoot menu type=%d -> showing booting notice\n",
+            Type));
+    CustomFbShowBootStatus (CUSTOM_BOOT_NOW_TEXT, FALSE);
+    return EFI_SUCCESS;
   }
 
   if (IsEnableDisplayMenuFlagSupported ()) {

@@ -90,6 +90,7 @@ found at
 #include "BootStats.h"
 #include "FastbootCmds.h"
 #include "FastbootMain.h"
+#include "UsbDescriptors.h"
 #include "LinuxLoaderLib.h"
 #include "MetaFormat.h"
 #include "SparseFormat.h"
@@ -122,6 +123,7 @@ CheckVirtualAbCriticalPartition (CHAR16 *PartitionName);
 
 STATIC FASTBOOT_VAR *Varlist;
 STATIC BOOLEAN Finished = FALSE;
+STATIC EFI_HANDLE mPendingEfiImage = NULL;
 STATIC CHAR8 StrSerialNum[MAX_RSP_SIZE];
 STATIC CHAR8 FullProduct[MAX_RSP_SIZE];
 STATIC CHAR8 StrVariant[MAX_RSP_SIZE];
@@ -2391,25 +2393,41 @@ BOOLEAN FastbootFatal (VOID)
   return Finished;
 }
 
+EFI_HANDLE FastbootTakePendingEfiImage (VOID)
+{
+  EFI_HANDLE Image = mPendingEfiImage;
+  mPendingEfiImage = NULL;
+  return Image;
+}
+
 /* This function must be called to deallocate the USB buffers, as well
  * as the main Fastboot Buffer. Also Frees Variable data Structure
  */
 EFI_STATUS
 FastbootCmdsUnInit (VOID)
 {
-  EFI_STATUS Status;
+  EFI_STATUS Status = EFI_SUCCESS;
+  FastbootDeviceData *DevData = GetFastbootDeviceData ();
 
-  if (mDataBuffer) {
-    Status = GetFastbootDeviceData ()->UsbDeviceProtocol->FreeTransferBuffer (
+  /* Stop USB before freeing DMA/transfer buffers. */
+  if (DevData != NULL && DevData->UsbDeviceProtocol != NULL &&
+      DevData->UsbDeviceProtocol->Stop != NULL) {
+    (VOID)DevData->UsbDeviceProtocol->Stop ();
+  }
+
+  if (mDataBuffer != NULL && DevData != NULL &&
+      DevData->UsbDeviceProtocol != NULL &&
+      DevData->UsbDeviceProtocol->FreeTransferBuffer != NULL) {
+    Status = DevData->UsbDeviceProtocol->FreeTransferBuffer (
         (VOID *)mDataBuffer);
-    if (Status != EFI_SUCCESS) {
-      DEBUG ((EFI_D_ERROR, "Failed to free up fastboot buffer\n"));
-      return Status;
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR, "Failed to free up fastboot buffer: %r\n", Status));
     }
+    mDataBuffer = NULL;
+    mUsbDataBuffer = NULL;
   }
   FastbootUnInit ();
-  GetFastbootDeviceData ()->UsbDeviceProtocol->Stop ();
-  return EFI_SUCCESS;
+  return Status;
 }
 
 /* This function must be called to check maximum allocatable chunk for
@@ -2900,12 +2918,76 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
 }
 
 #ifdef ENABLE_BOOT_CMD
+STATIC BOOLEAN
+IsPeCoffEfiImage (IN CONST VOID *Data, IN UINT32 Size)
+{
+  CONST UINT8 *Bytes = (CONST UINT8 *)Data;
+  UINT32 PeOff = 0;
+
+  if (Bytes == NULL || Size < 0x40U) {
+    return FALSE;
+  }
+  if (Bytes[0] != 'M' || Bytes[1] != 'Z') {
+    return FALSE;
+  }
+  CopyMem (&PeOff, Bytes + 0x3CU, sizeof (PeOff));
+  if (PeOff < 0x40U || (UINT64)PeOff + 24ULL > (UINT64)Size) {
+    return FALSE;
+  }
+  return (Bytes[PeOff] == 'P' && Bytes[PeOff + 1] == 'E' &&
+          Bytes[PeOff + 2] == 0 && Bytes[PeOff + 3] == 0);
+}
+
+STATIC BOOLEAN
+ExtractBootImageEfiPayload (IN  VOID    *Data,
+                            IN  UINT32   Size,
+                            OUT VOID   **EfiDataOut,
+                            OUT UINT32  *EfiSizeOut)
+{
+  UINT8 *Bytes = (UINT8 *)Data;
+  boot_img_hdr *Hdr = (boot_img_hdr *)Data;
+  boot_img_hdr_v3 *HdrV3 = (boot_img_hdr_v3 *)Data;
+  UINT32 KernelOff;
+  UINT32 KernelSize;
+
+  if (Bytes == NULL || EfiDataOut == NULL || EfiSizeOut == NULL ||
+      Size < sizeof (boot_img_hdr)) {
+    return FALSE;
+  }
+  if (CompareMem (Hdr->magic, BOOT_MAGIC, BOOT_MAGIC_SIZE) != 0) {
+    return FALSE;
+  }
+
+  if (Hdr->header_version >= BOOT_HEADER_VERSION_THREE) {
+    KernelOff = BOOT_IMG_MAX_PAGE_SIZE;
+    KernelSize = HdrV3->kernel_size;
+  } else {
+    KernelOff = Hdr->page_size;
+    KernelSize = Hdr->kernel_size;
+  }
+
+  if (KernelOff == 0 || KernelSize == 0 ||
+      (UINT64)KernelOff + (UINT64)KernelSize > (UINT64)Size) {
+    return FALSE;
+  }
+  if (!IsPeCoffEfiImage (Bytes + KernelOff, KernelSize)) {
+    return FALSE;
+  }
+
+  *EfiDataOut = Bytes + KernelOff;
+  *EfiSizeOut = KernelSize;
+  return TRUE;
+}
+
 STATIC VOID
 CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
 {
   boot_img_hdr *hdr = Data;
   boot_img_hdr_v3 *HdrV3 = Data;
   EFI_STATUS Status = EFI_SUCCESS;
+  EFI_HANDLE NewEfiHandle = NULL;
+  VOID *EfiData = NULL;
+  UINT32 EfiSize = 0;
   UINT32 ImageSizeActual = 0;
   UINT32 SigActual = SIGACTUAL;
   CHAR8 Resp[MAX_RSP_SIZE];
@@ -2932,8 +3014,41 @@ CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
           "Fastboot boot command is not available in locked device");
       return;
   }
-  if (Size < sizeof (boot_img_hdr)) {
-    FastbootFail ("Invalid Boot image Header");
+
+  /* Support chainloading raw PE/COFF .efi or boot.img-wrapped .efi payloads. */
+  if (IsPeCoffEfiImage (Data, Size)) {
+    EfiData = Data;
+    EfiSize = Size;
+  } else if (Size >= sizeof (boot_img_hdr) &&
+             CompareMem (hdr->magic, BOOT_MAGIC, BOOT_MAGIC_SIZE) == 0) {
+    (VOID)ExtractBootImageEfiPayload (Data, Size, &EfiData, &EfiSize);
+  } else {
+    FastbootFail ("Invalid boot/EFI image header");
+    return;
+  }
+
+  if (EfiData != NULL) {
+    if (mPendingEfiImage != NULL) {
+      (VOID)gBS->UnloadImage (mPendingEfiImage);
+      mPendingEfiImage = NULL;
+    }
+
+    Status = gBS->LoadImage (FALSE, gImageHandle, NULL,
+                             EfiData, EfiSize, &NewEfiHandle);
+    if (EFI_ERROR (Status) || NewEfiHandle == NULL) {
+      AsciiSPrint (Resp, sizeof (Resp),
+                   "Failed to load EFI image: %r", Status);
+      FastbootFail (Resp);
+      return;
+    }
+
+    /* Defer StartImage until FastbootInitialize() exits HandleEvent() and stops USB. */
+    DEBUG ((EFI_D_INFO,
+            "CmdBoot: Loaded EFI image (0x%p, %u bytes), deferring StartImage\n",
+            NewEfiHandle, EfiSize));
+    mPendingEfiImage = NewEfiHandle;
+    Finished = TRUE;
+    FastbootOkay ("");
     return;
   }
 
@@ -2990,7 +3105,9 @@ CmdBoot (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
   FastbootOkay ("");
   FastbootUsbDeviceStop ();
   ResetBootDevImage ();
-  BootLinux (&Info);
+  Status = BootLinux (&Info);
+  DEBUG ((EFI_D_ERROR, "CmdBoot: BootLinux returned: %r\n", Status));
+  Finished = TRUE;
 
 out:
   ResetBootDevImage ();
@@ -4186,11 +4303,11 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
       {"oem audio-framework", CmdOemAudioFrameWork},
   };
 
-  /* Register the commands only for non-user builds */
-  Status = BoardSerialNum (StrSerialNum, sizeof (StrSerialNum));
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error Finding board serial num: %x\n", Status));
-    return Status;
+  /* Always obtain a serial number (USBFn -> BoardSerialNum -> fallback). */
+  ZeroMem (StrSerialNum, sizeof (StrSerialNum));
+  Status = FastbootGetSerialWithFallback (StrSerialNum, sizeof (StrSerialNum));
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN, "Fastboot: serial fallback warning: %r\n", Status));
   }
   /* Publish getvar variables */
   FastbootPublishVar ("kernel", "uefi");
@@ -4294,13 +4411,15 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
     FastbootPublishVar ("snapshot-update-status", SnapshotMergeState);
   }
 
-  // Read Allow Ulock Flag
+  // Read Allow Unlock Flag (non-fatal if FRP partition is unavailable)
   Status = ReadAllowUnlockValue (&IsAllowUnlock);
-  DEBUG ((EFI_D_VERBOSE, "IsAllowUnlock is %d\n", IsAllowUnlock));
-
-  if (Status != EFI_SUCCESS) {
-    DEBUG ((EFI_D_ERROR, "Error Reading FRP partition: %r\n", Status));
-    return Status;
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_WARN,
+            "Fastboot: FRP unavailable (%r), defaulting IsAllowUnlock=0\n",
+            Status));
+    IsAllowUnlock = FALSE;
+  } else {
+    DEBUG ((EFI_D_VERBOSE, "IsAllowUnlock is %d\n", IsAllowUnlock));
   }
 
   return EFI_SUCCESS;

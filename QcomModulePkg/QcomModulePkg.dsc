@@ -271,6 +271,9 @@
   !if $(EXCLUSIVE_SME_MTE)
       GCC:*_*_*_CC_FLAGS = -DEXCLUSIVE_SME_MTE
   !endif
+  !ifdef $(CUSTOM_FB_ROTATION_DEG)
+      GCC:*_*_*_CC_FLAGS = -DCUSTOM_FB_ROTATION_DEG=$(CUSTOM_FB_ROTATION_DEG)
+  !endif
 
 
 [PcdsFixedAtBuild.common]
@@ -282,7 +285,7 @@
 # ASSERT_BREAKPOINT_ENABLED  0x10
 # ASSERT_DEADLOOP_ENABLED    0x20
 
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x2f
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x03
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000042
   gEfiMdePkgTokenSpaceGuid.PcdReportStatusCodePropertyMask|0x06
 

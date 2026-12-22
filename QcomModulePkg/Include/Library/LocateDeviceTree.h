@@ -188,6 +188,12 @@ typedef struct PmicIdInfo {
   UINT64 DtMatchVal;
 } PmicIdInfo;
 
+/* High-priority Oplus DTBO root-node match bits (kept separate from DtMatchVal). */
+#define OPLUS_MATCH_REGION  BIT (0)
+#define OPLUS_MATCH_GAUGE   BIT (1)
+#define OPLUS_MATCH_HW      BIT (2)
+#define OPLUS_MATCH_PROJECT BIT (3)
+
 typedef struct DtInfo {
   UINT32 DtPlatformId;
   UINT32 DtSocRev;
@@ -202,6 +208,7 @@ typedef struct DtInfo {
   UINT32 DtPmicModel[MAX_PMIC_IDX];
   UINT32 DtPmicRev[MAX_PMIC_IDX];
   UINT64 DtMatchVal;
+  UINT32 OplusMatchVal;
   VOID *Dtb;
 } DtInfo;
 

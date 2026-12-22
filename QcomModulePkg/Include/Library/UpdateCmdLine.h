@@ -125,6 +125,7 @@ typedef struct UpdateCmdLineParamList {
   CHAR8 *AudioFrameWork;
   CHAR8 *ModemPathCmdLine;
   CONST CHAR8 *MTECmdLine;
+  CONST CHAR8 *OplusCmdLine;
 } UpdateCmdLineParamList;
 
 
