@@ -33,10 +33,6 @@
 #define CUSTOM_FB_FONT_SCALE_TITLE 4
 #endif
 
-#ifndef CUSTOM_FB_FONT_SCALE_SUBTITLE
-#define CUSTOM_FB_FONT_SCALE_SUBTITLE 2
-#endif
-
 #ifndef CUSTOM_FB_FONT_SCALE_BODY
 #define CUSTOM_FB_FONT_SCALE_BODY 2
 #endif
@@ -55,8 +51,7 @@
 #endif
 
 /* Brand strings */
-#define CUSTOM_FB_TITLE_TEXT     "CUSTOM FASTBOOT"
-#define CUSTOM_FB_SUBTITLE_TEXT  "SM8850 / Canoe Standalone Loader"
+#define CUSTOM_FB_TITLE_TEXT     "OnePlus Iceland Fastboot"
 #define CUSTOM_FB_FOOTER_HINT    "VOL+/VOL-: Move Select    POWER: Confirm Action"
 
 /* Helper macro to write BGR0 UEFI GOP pixel literals from RGB hex values. */

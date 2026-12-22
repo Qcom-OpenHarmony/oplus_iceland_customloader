@@ -22,15 +22,14 @@
 
 typedef struct {
   CONST CHAR8 *Label;
-  CONST CHAR8 *Detail;
   INTN Action;
 } CUSTOM_MENU_ITEM;
 
 STATIC CONST CUSTOM_MENU_ITEM mMenuItems[] = {
-  { "Reboot System",        "Cold reset to normal boot",        RESTART  },
-  { "Reboot to Bootloader", "Reboot into stock OEM Fastboot",   FASTBOOT },
-  { "Reboot to Recovery",   "Reboot into Recovery mode",        RECOVER  },
-  { "Power Off",            "Shut down the device",             POWEROFF },
+  { "Reboot System",        RESTART  },
+  { "Reboot to Bootloader", FASTBOOT },
+  { "Reboot to Recovery",   RECOVER  },
+  { "Power Off",            POWEROFF },
 };
 
 STATIC CUSTOM_GOP_CTX mGopCtx;
@@ -78,7 +77,6 @@ typedef struct {
   UINT32 HeaderH;
   UINT32 FooterH;
   UINT32 TitleScale;
-  UINT32 SubScale;
   UINT32 BodyScale;
   UINT32 MenuScale;
   UINT32 HintScale;
@@ -87,10 +85,6 @@ typedef struct {
   UINT32 InfoY;
   UINT32 InfoW;
   UINT32 InfoH;
-  UINT32 BadgeX;
-  UINT32 BadgeY;
-  UINT32 BadgeW;
-  UINT32 BadgeH;
   UINT32 MenuX;
   UINT32 MenuY;
   UINT32 MenuW;
@@ -138,7 +132,6 @@ ComputeLayout (VOID)
     UINT32 LogoSpan = gCustomLogo.Width * LogoScale + 32U;
     UINT32 TextAvail = (InnerW > LogoSpan) ? (InnerW - LogoSpan) : InnerW;
     mLayout.TitleScale = ClampScale (CUSTOM_FB_FONT_SCALE_TITLE, 20, TextAvail);
-    mLayout.SubScale = ClampScale (CUSTOM_FB_FONT_SCALE_SUBTITLE, 34, TextAvail);
   }
   BodyScale = ClampScale (CUSTOM_FB_FONT_SCALE_BODY, 54, InnerW - 40);
   MenuScale = ClampScale (CUSTOM_FB_FONT_SCALE_MENU, 30, InnerW - 80);
@@ -148,8 +141,8 @@ ComputeLayout (VOID)
   mLayout.MenuScale = MenuScale;
 
   HeaderH = gCustomLogo.Height * LogoScale + Pad;
-  if (HeaderH < (16U * mLayout.TitleScale + 16U * mLayout.SubScale + 32U)) {
-    HeaderH = 16U * mLayout.TitleScale + 16U * mLayout.SubScale + 32U;
+  if (HeaderH < (16U * mLayout.TitleScale + 32U)) {
+    HeaderH = 16U * mLayout.TitleScale + 32U;
   }
   FooterH = 16U * mLayout.HintScale + 28U;
   mLayout.HeaderH = HeaderH;
@@ -161,12 +154,7 @@ ComputeLayout (VOID)
   mLayout.InfoX = Pad;
   mLayout.InfoY = CurY;
   mLayout.InfoW = InnerW;
-  mLayout.InfoH = LineH * 6 + 32U;
-
-  mLayout.BadgeW = (InnerW > 420U) ? 380U : (InnerW / 2);
-  mLayout.BadgeH = 16U * BodyScale + 20U;
-  mLayout.BadgeX = mLayout.InfoX + mLayout.InfoW - mLayout.BadgeW - 20U;
-  mLayout.BadgeY = mLayout.InfoY + 18U;
+  mLayout.InfoH = LineH * 3 + 32U;
 
   CurY += mLayout.InfoH + Pad / 2;
   mLayout.MenuX = Pad;
@@ -186,26 +174,11 @@ ComputeLayout (VOID)
 }
 
 STATIC VOID
-FormatStatusTag (IN EFI_STATUS Status, OUT CHAR8 *Buf, IN UINTN Len)
-{
-  if (Status == EFI_SUCCESS) {
-    AsciiSPrint (Buf, Len, "OK");
-  } else if (Status == EFI_NOT_READY) {
-    AsciiSPrint (Buf, Len, "PENDING");
-  } else {
-    AsciiSPrint (Buf, Len, "MISSING(%r)", Status);
-  }
-}
-
-STATIC VOID
 RenderInfoCard (VOID)
 {
   CHAR8 Line[128];
-  CHAR8 UsbDevTag[40];
-  CHAR8 UsbFnTag[40];
   CHAR8 HwName[32];
   CHAR8 SerialBuf[64];
-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL BadgeBg = FB_COLOR_WARN_BG;
   EFI_GRAPHICS_OUTPUT_BLT_PIXEL BadgeFg = FB_COLOR_WARN;
   UINT32 LineH = 16U * mLayout.BodyScale + 12U;
   UINT32 Tx = mLayout.InfoX + 24U;
@@ -220,35 +193,16 @@ RenderInfoCard (VOID)
   if (mUiStatusValid) {
     StateStr = (mUiStatus.StateText[0] != '\0') ? mUiStatus.StateText : "UNKNOWN";
     if (mUiStatus.FastbootReady) {
-      BadgeBg = FB_COLOR_OK_BG;
       BadgeFg = FB_COLOR_OK;
     } else if (mUiStatus.UsbStartStatus != EFI_NOT_READY &&
                EFI_ERROR (mUiStatus.UsbStartStatus)) {
-      BadgeBg = FB_COLOR_ERR_BG;
       BadgeFg = FB_COLOR_ERR;
     }
-    FormatStatusTag (mUiStatus.UsbDevStatus, UsbDevTag, sizeof (UsbDevTag));
-    FormatStatusTag (mUiStatus.UsbFnStatus, UsbFnTag, sizeof (UsbFnTag));
     AsciiStrnCpyS (SerialBuf, sizeof (SerialBuf),
                    mUiStatus.Serial[0] ? mUiStatus.Serial : "N/A",
                    sizeof (SerialBuf) - 1);
   } else {
-    AsciiSPrint (UsbDevTag, sizeof (UsbDevTag), "PENDING");
-    AsciiSPrint (UsbFnTag, sizeof (UsbFnTag), "PENDING");
     AsciiSPrint (SerialBuf, sizeof (SerialBuf), "N/A");
-  }
-
-  /* Status badge in top-right of info card */
-  CustomGopFillRect (&mGopCtx, mLayout.BadgeX, mLayout.BadgeY,
-                     mLayout.BadgeW, mLayout.BadgeH, BadgeBg);
-  CustomGopDrawRectBorder (&mGopCtx, mLayout.BadgeX, mLayout.BadgeY,
-                           mLayout.BadgeW, mLayout.BadgeH, 2U, BadgeFg);
-  {
-    UINT32 StrW = CustomGopMeasureStringWidth (StateStr, mLayout.BodyScale);
-    UINT32 Bx = mLayout.BadgeX + ((mLayout.BadgeW > StrW) ? (mLayout.BadgeW - StrW) / 2U : 8U);
-    UINT32 By = mLayout.BadgeY + (mLayout.BadgeH - 16U * mLayout.BodyScale) / 2U;
-    CustomGopDrawStringScaled (&mGopCtx, Bx, By, StateStr, mLayout.BodyScale,
-                               BadgeFg, BadgeBg);
   }
 
   ZeroMem (HwName, sizeof (HwName));
@@ -262,31 +216,12 @@ RenderInfoCard (VOID)
                              BadgeFg, FB_COLOR_CARD_BG);
   Ty += LineH;
 
-  AsciiSPrint (Line, sizeof (Line), "DISPLAY  : %ux%u (native %a)",
-               mGopCtx.NativeWidth, mGopCtx.NativeHeight,
-               CustomGopPixelFormatName (mGopCtx.PixelFormat));
-  CustomGopDrawStringScaled (&mGopCtx, Tx, Ty, Line, mLayout.BodyScale,
-                             FB_COLOR_TEXT_MAIN, FB_COLOR_CARD_BG);
-  Ty += LineH;
-
-  AsciiSPrint (Line, sizeof (Line), "ROTATION : %u deg (logical %ux%u)",
-               mGopCtx.RotationDeg, mGopCtx.LogicalWidth, mGopCtx.LogicalHeight);
-  CustomGopDrawStringScaled (&mGopCtx, Tx, Ty, Line, mLayout.BodyScale,
-                             FB_COLOR_ACCENT, FB_COLOR_CARD_BG);
-  Ty += LineH;
-
   AsciiSPrint (Line, sizeof (Line), "PLATFORM : %a / %a", PRODUCT_NAME, HwName);
   CustomGopDrawStringScaled (&mGopCtx, Tx, Ty, Line, mLayout.BodyScale,
                              FB_COLOR_TEXT_MAIN, FB_COLOR_CARD_BG);
   Ty += LineH;
 
   AsciiSPrint (Line, sizeof (Line), "SERIAL   : %a", SerialBuf);
-  CustomGopDrawStringScaled (&mGopCtx, Tx, Ty, Line, mLayout.BodyScale,
-                             FB_COLOR_TEXT_MUTED, FB_COLOR_CARD_BG);
-  Ty += LineH;
-
-  AsciiSPrint (Line, sizeof (Line), "USB      : UsbDev=%a  UsbFn=%a",
-               UsbDevTag, UsbFnTag);
   CustomGopDrawStringScaled (&mGopCtx, Tx, Ty, Line, mLayout.BodyScale,
                              FB_COLOR_TEXT_MUTED, FB_COLOR_CARD_BG);
 }
@@ -321,20 +256,6 @@ RenderMenuItem (IN UINT32 Index, IN BOOLEAN Selected)
   Ty = Y + (mLayout.MenuItemH - 16U * mLayout.MenuScale) / 2U;
   CustomGopDrawStringScaled (&mGopCtx, mLayout.MenuX + 20U, Ty, Line,
                              mLayout.MenuScale, Fg, Bg);
-
-  if (mLayout.MenuW >= 900U) {
-    UINT32 DetailW = CustomGopMeasureStringWidth (
-        mMenuItems[Index].Detail, mLayout.BodyScale);
-    if (mLayout.MenuW > DetailW + 64U &&
-        (CustomGopMeasureStringWidth (Line, mLayout.MenuScale) + DetailW + 80U) < mLayout.MenuW) {
-      UINT32 Dx = mLayout.MenuX + mLayout.MenuW - DetailW - 24U;
-      UINT32 Dy = Y + (mLayout.MenuItemH - 16U * mLayout.BodyScale) / 2U;
-      CustomGopDrawStringScaled (&mGopCtx, Dx, Dy, mMenuItems[Index].Detail,
-                                 mLayout.BodyScale,
-                                 Selected ? FB_COLOR_TEXT_MAIN : FB_COLOR_TEXT_MUTED,
-                                 Bg);
-    }
-  }
 }
 
 STATIC VOID
@@ -361,15 +282,10 @@ RenderFullScreen (VOID)
   CustomGopDrawImage (&mGopCtx, &gCustomLogo, LogoX, LogoY, mLayout.LogoScale);
 
   TitleX = LogoX + gCustomLogo.Width * mLayout.LogoScale + 28U;
-  TitleY = (mLayout.HeaderH - 4U -
-            (16U * mLayout.TitleScale + 10U + 16U * mLayout.SubScale)) / 2U;
+  TitleY = (mLayout.HeaderH - 4U - 16U * mLayout.TitleScale) / 2U;
   CustomGopDrawStringScaled (&mGopCtx, TitleX, TitleY, CUSTOM_FB_TITLE_TEXT,
                              mLayout.TitleScale, FB_COLOR_TEXT_MAIN,
                              FB_COLOR_HEADER_BG);
-  CustomGopDrawStringScaled (&mGopCtx, TitleX,
-                             TitleY + 16U * mLayout.TitleScale + 10U,
-                             CUSTOM_FB_SUBTITLE_TEXT, mLayout.SubScale,
-                             FB_COLOR_ACCENT, FB_COLOR_HEADER_BG);
 
   RenderInfoCard ();
 
