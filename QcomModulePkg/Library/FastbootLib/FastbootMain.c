@@ -559,6 +559,7 @@ EFI_STATUS FastbootInitialize (VOID)
   StoreRootDeviceType ();
   /* Wait for USB events in loop while timer event handles hardware keys */
   while (1) {
+    MenuKeysProcessPendingAction ();
     Status = HandleUsbEvents ();
     if (EFI_ERROR (Status) && (Status != EFI_ABORTED)) {
       DEBUG ((EFI_D_ERROR, "Error, failed to handle USB event: %r\n", Status));

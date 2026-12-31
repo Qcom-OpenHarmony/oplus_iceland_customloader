@@ -9,12 +9,17 @@
  */
 
 #include "AutoGen.h"
+#include <FastbootLib/FastbootCmds.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DrawUI.h>
 #include <Library/FastbootMenu.h>
+#include <Library/LinuxLoaderLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/MenuKeysDetection.h>
+#include <Library/PartitionTableUpdate.h>
+#include <Library/PrintLib.h>
 #include <Library/ShutdownServices.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -24,6 +29,8 @@
 
 STATIC EFI_EVENT mKeyTimerEvent = NULL;
 STATIC UINT32 mCurrentOption = 0;
+STATIC volatile INTN mPendingAction = NOACTION;
+STATIC volatile BOOLEAN mActionInProgress = FALSE;
 
 EFI_STATUS
 CustomFbPollSingleKey (OUT UINT32 *ScanCodeOut, OUT CHAR16 *CharOut)
@@ -87,6 +94,244 @@ CustomFbPollSingleKey (OUT UINT32 *ScanCodeOut, OUT CHAR16 *CharOut)
   return EFI_NOT_FOUND;
 }
 
+STATIC EFI_STATUS
+ZeroFillPartition (IN EFI_BLOCK_IO_PROTOCOL *BlockIo)
+{
+  EFI_STATUS Status = EFI_SUCCESS;
+  UINT64 PartitionSize;
+  UINT32 BlockSize;
+  UINTN ChunkSize;
+  UINTN Pages;
+  VOID *ZeroBuf;
+  UINT64 Remaining;
+  EFI_LBA Lba = 0;
+
+  if (BlockIo == NULL || BlockIo->Media == NULL ||
+      BlockIo->WriteBlocks == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  PartitionSize = GetPartitionSize (BlockIo);
+  if (BlockSize == 0 || PartitionSize == 0 ||
+      (PartitionSize % BlockSize) != 0) {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+
+  ChunkSize = 64U * 1024U;
+  if (ChunkSize > PartitionSize) {
+    ChunkSize = (UINTN)PartitionSize;
+  }
+  ChunkSize = (ChunkSize / BlockSize) * BlockSize;
+  if (ChunkSize == 0) {
+    ChunkSize = BlockSize;
+  }
+
+  Pages = EFI_SIZE_TO_PAGES (ChunkSize);
+  ZeroBuf = AllocatePages (Pages);
+  if (ZeroBuf == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+  ZeroMem (ZeroBuf, ChunkSize);
+
+  Remaining = PartitionSize;
+  while (Remaining > 0) {
+    UINTN WriteSize = (Remaining > ChunkSize) ? ChunkSize : (UINTN)Remaining;
+    Status = BlockIo->WriteBlocks (BlockIo, BlockIo->Media->MediaId,
+                                   Lba, WriteSize, ZeroBuf);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR,
+              "CustomFB: ZeroFill WriteBlocks LBA=%lu size=%u failed: %r\n",
+              Lba, WriteSize, Status));
+      break;
+    }
+    Lba += WriteSize / BlockSize;
+    Remaining -= WriteSize;
+  }
+
+  FreePages (ZeroBuf, Pages);
+
+  if (!EFI_ERROR (Status) && BlockIo->FlushBlocks != NULL) {
+    Status = BlockIo->FlushBlocks (BlockIo);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR, "CustomFB: ZeroFill FlushBlocks failed: %r\n",
+              Status));
+    }
+  }
+
+  return Status;
+}
+
+STATIC EFI_STATUS
+LocatePartitionHandles (IN CHAR16 *PartitionName,
+                        OUT HandleInfo *HandleInfoList,
+                        IN OUT UINT32 *MaxHandles)
+{
+  EFI_STATUS Status;
+  PartiSelectFilter Filter;
+  UINT32 Attribs;
+
+  if (PartitionName == NULL || HandleInfoList == NULL ||
+      MaxHandles == NULL || *MaxHandles == 0) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  ZeroMem (&Filter, sizeof (Filter));
+  Filter.PartitionLabel = PartitionName;
+
+  Attribs = BLK_IO_SEL_PARTITIONED_GPT |
+            BLK_IO_SEL_MEDIA_TYPE_NON_REMOVABLE |
+            BLK_IO_SEL_MATCH_PARTITION_LABEL;
+
+  Status = GetBlkIOHandles (Attribs, &Filter, HandleInfoList, MaxHandles);
+  if (EFI_ERROR (Status)) {
+    *MaxHandles = 0;
+    return Status;
+  }
+  if (*MaxHandles == 0) {
+    return EFI_NOT_FOUND;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS
+ErasePartitionHandles (IN CONST CHAR16 *PartitionName,
+                       IN HandleInfo *HandleInfoList,
+                       IN UINT32 HandleCount)
+{
+  EFI_STATUS Status = EFI_SUCCESS;
+  UINT32 Idx;
+
+  if (HandleInfoList == NULL || HandleCount == 0) {
+    return EFI_NOT_FOUND;
+  }
+
+  for (Idx = 0; Idx < HandleCount; Idx++) {
+    EFI_BLOCK_IO_PROTOCOL *BlockIo = HandleInfoList[Idx].BlkIo;
+    EFI_HANDLE *Handle = HandleInfoList[Idx].Handle;
+    UINT64 Size;
+
+    if (BlockIo == NULL || BlockIo->Media == NULL || Handle == NULL) {
+      DEBUG ((EFI_D_ERROR, "CustomFB: Invalid BlockIo/Handle for %s[%u]\n",
+              PartitionName, Idx));
+      return EFI_VOLUME_CORRUPTED;
+    }
+
+    if (BlockIo->Media->ReadOnly) {
+      DEBUG ((EFI_D_ERROR, "CustomFB: Partition %s[%u] is read-only\n",
+              PartitionName, Idx));
+      return EFI_WRITE_PROTECTED;
+    }
+
+    Size = GetPartitionSize (BlockIo);
+    DEBUG ((EFI_D_INFO,
+            "CustomFB: Erasing partition %s[%u] (size=%lu bytes, blk=%u)\n",
+            PartitionName, Idx, Size, BlockIo->Media->BlockSize));
+
+    Status = ErasePartition (BlockIo, Handle);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_WARN,
+              "CustomFB: ErasePartition(%s[%u]) failed (%r), falling back to zero-fill\n",
+              PartitionName, Idx, Status));
+      Status = ZeroFillPartition (BlockIo);
+      if (EFI_ERROR (Status)) {
+        DEBUG ((EFI_D_ERROR,
+                "CustomFB: ZeroFillPartition(%s[%u]) failed (%r)\n",
+                PartitionName, Idx, Status));
+        return Status;
+      }
+    } else if (BlockIo->FlushBlocks != NULL) {
+      EFI_STATUS FlushStatus = BlockIo->FlushBlocks (BlockIo);
+      if (EFI_ERROR (FlushStatus)) {
+        DEBUG ((EFI_D_WARN,
+                "CustomFB: FlushBlocks(%s[%u]) after erase returned %r\n",
+                PartitionName, Idx, FlushStatus));
+      }
+    }
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC VOID
+ExecuteEraseDdrAndReboot (VOID)
+{
+  EFI_STATUS Status;
+  EFI_STATUS BackupLocateStatus;
+  HandleInfo DdrHandles[4];
+  HandleInfo BackupHandles[4];
+  UINT32 DdrCount = ARRAY_SIZE (DdrHandles);
+  UINT32 BackupCount = ARRAY_SIZE (BackupHandles);
+  BOOLEAN HasBackup = FALSE;
+  CHAR8 StatusBuf[64];
+
+  DEBUG ((EFI_D_INFO,
+          "CustomFB: Action -> Erase DDR partition(including ddr_backup) and reboot\n"));
+
+  WaitForFlashFinished ();
+
+  CustomFbUiSetActionStatus ("ERASING DDR & DDR_BACKUP...", FALSE, FALSE);
+
+  /* Locate ddr (required) and ddr_backup (erased whenever present). */
+  ZeroMem (DdrHandles, sizeof (DdrHandles));
+  Status = LocatePartitionHandles ((CHAR16 *)L"ddr", DdrHandles, &DdrCount);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "CustomFB: Partition 'ddr' locate failed: %r\n", Status));
+    AsciiSPrint (StatusBuf, sizeof (StatusBuf), "DDR NOT FOUND (%r)", Status);
+    CustomFbUiSetActionStatus (StatusBuf, FALSE, TRUE);
+    return;
+  }
+
+  ZeroMem (BackupHandles, sizeof (BackupHandles));
+  BackupLocateStatus = LocatePartitionHandles (
+      (CHAR16 *)L"ddr_backup", BackupHandles, &BackupCount);
+  if (!EFI_ERROR (BackupLocateStatus) && BackupCount > 0) {
+    HasBackup = TRUE;
+  } else if (BackupLocateStatus == EFI_NOT_FOUND) {
+    DEBUG ((EFI_D_WARN,
+            "CustomFB: Partition 'ddr_backup' not found; erasing 'ddr' only\n"));
+  } else {
+    DEBUG ((EFI_D_ERROR,
+            "CustomFB: Partition 'ddr_backup' locate failed: %r\n",
+            BackupLocateStatus));
+    AsciiSPrint (StatusBuf, sizeof (StatusBuf),
+                 "DDR_BACKUP ERR (%r)", BackupLocateStatus);
+    CustomFbUiSetActionStatus (StatusBuf, FALSE, TRUE);
+    return;
+  }
+
+  /* Erase ddr_backup first so a backup erase failure leaves ddr untouched. */
+  if (HasBackup) {
+    Status = ErasePartitionHandles (L"ddr_backup", BackupHandles, BackupCount);
+    if (EFI_ERROR (Status)) {
+      AsciiSPrint (StatusBuf, sizeof (StatusBuf),
+                   "ERASE DDR_BACKUP FAIL (%r)", Status);
+      CustomFbUiSetActionStatus (StatusBuf, FALSE, TRUE);
+      return;
+    }
+  }
+
+  Status = ErasePartitionHandles (L"ddr", DdrHandles, DdrCount);
+  if (EFI_ERROR (Status)) {
+    AsciiSPrint (StatusBuf, sizeof (StatusBuf), "ERASE DDR FAIL (%r)", Status);
+    CustomFbUiSetActionStatus (StatusBuf, FALSE, TRUE);
+    return;
+  }
+
+  if (HasBackup) {
+    DEBUG ((EFI_D_INFO,
+            "CustomFB: Erased 'ddr' and 'ddr_backup' successfully; cold rebooting for DDR training\n"));
+    CustomFbUiSetActionStatus ("DDR & DDR_BACKUP ERASED - REBOOTING...", TRUE, FALSE);
+  } else {
+    DEBUG ((EFI_D_INFO,
+            "CustomFB: Erased 'ddr' successfully (no 'ddr_backup'); cold rebooting for DDR training\n"));
+    CustomFbUiSetActionStatus ("DDR ERASED - REBOOTING...", TRUE, FALSE);
+  }
+
+  MicroSecondDelay (500000);
+  RebootDevice (NORMAL_MODE);
+}
+
 STATIC VOID
 ExecuteAction (IN INTN Action)
 {
@@ -107,9 +352,36 @@ ExecuteAction (IN INTN Action)
     DEBUG ((EFI_D_INFO, "CustomFB: Action -> Power Off\n"));
     ShutdownDevice ();
     break;
+  case ERASE_DDR_REBOOT:
+    ExecuteEraseDdrAndReboot ();
+    break;
   default:
     break;
   }
+}
+
+VOID
+MenuKeysProcessPendingAction (VOID)
+{
+  INTN Action;
+  EFI_TPL OldTpl;
+
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  Action = mPendingAction;
+  if (Action == NOACTION || mActionInProgress) {
+    gBS->RestoreTPL (OldTpl);
+    return;
+  }
+  mPendingAction = NOACTION;
+  mActionInProgress = TRUE;
+  gBS->RestoreTPL (OldTpl);
+
+  ExecuteAction (Action);
+
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
+  mPendingAction = NOACTION;
+  mActionInProgress = FALSE;
+  gBS->RestoreTPL (OldTpl);
 }
 
 STATIC VOID
@@ -117,7 +389,7 @@ HandleKeyAction (IN UINT32 ScanCode, IN CHAR16 UnicodeChar)
 {
   UINT32 Count = CustomFbUiGetOptionCount ();
 
-  if (Count == 0) {
+  if (Count == 0 || mActionInProgress || mPendingAction != NOACTION) {
     return;
   }
 
@@ -136,7 +408,14 @@ HandleKeyAction (IN UINT32 ScanCode, IN CHAR16 UnicodeChar)
   /* On Qualcomm SM8850 Canoe, Power arrives as '\r' or SCAN_SUSPEND. */
   if (ScanCode == SCAN_SUSPEND || UnicodeChar == CHAR_CARRIAGE_RETURN ||
       UnicodeChar == CHAR_LINEFEED) {
-    ExecuteAction (CustomFbUiGetOptionAction (mCurrentOption));
+    INTN Action = CustomFbUiGetOptionAction (mCurrentOption);
+    if (Action >= 0 && Action != NOACTION) {
+      /*
+       * Defer execution to TPL_APPLICATION via MenuKeysProcessPendingAction()
+       * so BlockIo / EraseBlocks / WaitForEvent never run inside TPL_CALLBACK.
+       */
+      mPendingAction = Action;
+    }
   }
 }
 
@@ -191,6 +470,7 @@ WaitForExitKeysDetection (VOID)
 {
   /* Stay alive polling keys until ExitMenuKeysDetection() is called or device reboots. */
   while (mKeyTimerEvent != NULL) {
+    MenuKeysProcessPendingAction ();
     MicroSecondDelay (50000);
   }
 }
@@ -201,6 +481,8 @@ MenuKeysDetectionInit (IN VOID *mMenuInfo)
   EFI_STATUS Status;
 
   mCurrentOption = 0;
+  mPendingAction = NOACTION;
+  mActionInProgress = FALSE;
   ExitMenuKeysDetection ();
 
   /*

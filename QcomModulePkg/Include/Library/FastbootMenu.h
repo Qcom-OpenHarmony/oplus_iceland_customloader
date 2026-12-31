@@ -28,6 +28,9 @@ EFI_STATUS UpdateFastbootOptionItem (UINT32 OptionItem, UINT32 *pLocation);
 
 /* Extended custom UI APIs */
 VOID CustomFbUiSetStatus (IN CONST CUSTOM_FB_UI_STATUS *StatusInfo);
+VOID CustomFbUiSetActionStatus (IN CONST CHAR8 *StateText,
+                                IN BOOLEAN IsOk,
+                                IN BOOLEAN IsError);
 VOID CustomFbUiRefreshStatus (VOID);
 UINT32 CustomFbUiGetOptionCount (VOID);
 INTN CustomFbUiGetOptionAction (IN UINT32 OptionIndex);

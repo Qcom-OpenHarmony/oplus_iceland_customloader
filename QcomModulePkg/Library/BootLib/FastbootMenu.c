@@ -26,15 +26,18 @@ typedef struct {
 } CUSTOM_MENU_ITEM;
 
 STATIC CONST CUSTOM_MENU_ITEM mMenuItems[] = {
-  { "Reboot System",        RESTART  },
-  { "Reboot to Bootloader", FASTBOOT },
-  { "Reboot to Recovery",   RECOVER  },
-  { "Power Off",            POWEROFF },
+  { "Reboot System",                                        RESTART          },
+  { "Reboot to Bootloader",                                 FASTBOOT         },
+  { "Reboot to Recovery",                                   RECOVER          },
+  { "Power Off",                                            POWEROFF         },
+  { "Erase DDR partition(including ddr_backup) and reboot", ERASE_DDR_REBOOT },
 };
 
 STATIC CUSTOM_GOP_CTX mGopCtx;
 STATIC CUSTOM_FB_UI_STATUS mUiStatus;
 STATIC BOOLEAN mUiStatusValid = FALSE;
+STATIC BOOLEAN mActionStatusOverride = FALSE;
+STATIC EFI_GRAPHICS_OUTPUT_BLT_PIXEL mActionStatusColor;
 STATIC BOOLEAN mUiDrawn = FALSE;
 STATIC BOOLEAN mCountdownDrawn = FALSE;
 STATIC BOOLEAN mBootingTextDrawn = FALSE;
@@ -133,9 +136,23 @@ ComputeLayout (VOID)
     UINT32 TextAvail = (InnerW > LogoSpan) ? (InnerW - LogoSpan) : InnerW;
     mLayout.TitleScale = ClampScale (CUSTOM_FB_FONT_SCALE_TITLE, 20, TextAvail);
   }
-  BodyScale = ClampScale (CUSTOM_FB_FONT_SCALE_BODY, 54, InnerW - 40);
-  MenuScale = ClampScale (CUSTOM_FB_FONT_SCALE_MENU, 30, InnerW - 80);
-  mLayout.HintScale = ClampScale (CUSTOM_FB_FONT_SCALE_HINT, 48, InnerW - 20);
+  BodyScale = ClampScale (CUSTOM_FB_FONT_SCALE_BODY, 54,
+                          (InnerW > 40U) ? (InnerW - 40U) : InnerW);
+  {
+    UINT32 Idx;
+    UINT32 MaxMenuChars = 30U;
+    UINT32 MenuTextAvail = (InnerW > 48U) ? (InnerW - 48U) : InnerW;
+    for (Idx = 0; Idx < (UINT32)ARRAY_SIZE (mMenuItems); Idx++) {
+      UINT32 Len = (UINT32)AsciiStrLen (mMenuItems[Idx].Label) + 2U;
+      if (Len > MaxMenuChars) {
+        MaxMenuChars = Len;
+      }
+    }
+    MenuScale = ClampScale (CUSTOM_FB_FONT_SCALE_MENU, MaxMenuChars,
+                            MenuTextAvail);
+  }
+  mLayout.HintScale = ClampScale (CUSTOM_FB_FONT_SCALE_HINT, 48,
+                                  (InnerW > 20U) ? (InnerW - 20U) : InnerW);
 
   mLayout.BodyScale = BodyScale;
   mLayout.MenuScale = MenuScale;
@@ -192,7 +209,9 @@ RenderInfoCard (VOID)
 
   if (mUiStatusValid) {
     StateStr = (mUiStatus.StateText[0] != '\0') ? mUiStatus.StateText : "UNKNOWN";
-    if (mUiStatus.FastbootReady) {
+    if (mActionStatusOverride) {
+      BadgeFg = mActionStatusColor;
+    } else if (mUiStatus.FastbootReady) {
       BadgeFg = FB_COLOR_OK;
     } else if (mUiStatus.UsbStartStatus != EFI_NOT_READY &&
                EFI_ERROR (mUiStatus.UsbStartStatus)) {
@@ -316,6 +335,30 @@ CustomFbUiSetStatus (IN CONST CUSTOM_FB_UI_STATUS *StatusInfo)
   }
   CopyMem (&mUiStatus, StatusInfo, sizeof (mUiStatus));
   mUiStatusValid = TRUE;
+  mActionStatusOverride = FALSE;
+}
+
+VOID
+CustomFbUiSetActionStatus (IN CONST CHAR8 *StateText,
+                           IN BOOLEAN IsOk,
+                           IN BOOLEAN IsError)
+{
+  if (StateText == NULL) {
+    return;
+  }
+
+  AsciiStrnCpyS (mUiStatus.StateText, sizeof (mUiStatus.StateText),
+                 StateText, sizeof (mUiStatus.StateText) - 1);
+  mUiStatusValid = TRUE;
+  mActionStatusOverride = TRUE;
+  if (IsError) {
+    mActionStatusColor = FB_COLOR_ERR;
+  } else if (IsOk) {
+    mActionStatusColor = FB_COLOR_OK;
+  } else {
+    mActionStatusColor = FB_COLOR_WARN;
+  }
+  CustomFbUiRefreshStatus ();
 }
 
 VOID

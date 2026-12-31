@@ -35,4 +35,5 @@ EFI_STATUS EFIAPI
 MenuKeysDetectionInit (IN void *mMsgInfo);
 VOID ExitMenuKeysDetection (VOID);
 VOID WaitForExitKeysDetection (VOID);
+VOID MenuKeysProcessPendingAction (VOID);
 #endif /* __PLATFORM_MENU_KEYS_DETECTION_H */

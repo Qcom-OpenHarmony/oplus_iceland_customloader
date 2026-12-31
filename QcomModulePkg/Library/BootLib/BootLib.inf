@@ -150,6 +150,7 @@
 	gEfiSimpleTextInProtocolGuid
 	gEfiGraphicsOutputProtocolGuid
 	gEfiBlockIoProtocolGuid
+	gEfiEraseBlockProtocolGuid
 	gEfiLoadedImageProtocolGuid
 	gEfiDevicePathToTextProtocolGuid
 	gEfiDevicePathProtocolGuid
